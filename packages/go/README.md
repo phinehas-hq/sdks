@@ -294,6 +294,33 @@ func TestPhinehasMiddleware(t *testing.T) {
 
 ---
 
+## 6.5 Optional Phinehas Console Integration
+
+Set `Console: &phinehas.ConsoleConfig{...}` in `phinehas.Config` to enable async strike batching (`POST /v1/ingest/strikes`), startup key verification (`POST /v1/ingest/verify`), and ETag-cached project settings + Global Threat IP sync (`GET /v1/sdk/sync`). If `Console` or `APIKey` is omitted, `phinehas-go` stays 100% autonomous:
+
+```go
+guard := phinehas.New(phinehas.Config{
+	AllowList: []string{"127.0.0.1", "10.0.0.0/8"},
+	Console: &phinehas.ConsoleConfig{
+		APIKey:          os.Getenv("PHINEHAS_API_KEY"),
+		ProjectID:       "prj_01JXYZ...",
+		Service:         "go-gateway",
+		Environment:     "production",
+		SyncIntervalMs:  60000,
+		BatchSize:       50,
+		FlushIntervalMs: 2000,
+	},
+})
+defer guard.Close() // Flushes buffered strikes and closes store cleanly
+
+// Optional diagnostics / on-demand controls:
+// info, err := guard.Verify(ctx, "")
+// _, _ = guard.Sync(ctx)
+// _, _ = guard.Flush(ctx)
+```
+
+---
+
 ## 7. Navigation
 
 * [Root SDK Documentation](../../README.md)

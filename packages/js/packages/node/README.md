@@ -233,6 +233,34 @@ describe('Phinehas Express Security Middleware', () => {
 
 ---
 
+## 7.5 Optional Phinehas Console Integration
+
+Add the optional `console` sub-object to ship batched strikes asynchronously, verify keys at startup, and sync remote project whitelists, custom traps, and the Global Threat IP feed:
+
+```typescript
+const guard = phinehas({
+  allowList: ['127.0.0.1', '10.0.0.0/8'],
+  console: {
+    apiKey: process.env.PHINEHAS_API_KEY, // Omit for 100% autonomous local mode
+    projectId: 'prj_01JXYZ...',
+    service: 'express-api',
+    environment: 'production',
+    syncIntervalMs: 60_000,
+    batchSize: 50,
+    flushIntervalMs: 2_000,
+  },
+});
+
+app.use(guard);
+
+// Optional lifecycle & diagnostics helpers
+await guard.verify(); // Validate API key against POST /v1/ingest/verify
+await guard.sync();   // Trigger immediate ETag sync (GET /v1/sdk/sync)
+await guard.close();  // Flush buffered telemetry on graceful shutdown
+```
+
+---
+
 ## 8. Navigation
 
 * [Root SDK Documentation](../../../../README.md)

@@ -3,25 +3,21 @@ Phinehas Flask Extension
 Specification: Section 5.4 & Flask Integration
 """
 
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
-from .evaluator import ThreatEvaluator
-from .fastapi import is_ip_allowed, normalize_ip
-from .logger import PhinehasLogger
-from .store import BanStore, MemoryStore
-from .types import BanAction, LogFormat, StrikeCallback, StrikeEvent
+from typing import Any, Dict, List, Optional, Union
+
+from .defense import PhinehasDefenseEngine
+from .ip import normalize_ip
+from .store import BanStore
+from .types import BanAction, ConsoleConfig, LogFormat, StrikeCallback
 
 try:
-    from flask import request, abort, make_response, Response
+    from flask import make_response, request
     FLASK_AVAILABLE = True
 except ImportError:
     FLASK_AVAILABLE = False
     request = None  # type: ignore
 
-    def abort(status: int):  # type: ignore
-        raise Exception(f"HTTP {status}")
-
-    def make_response(content: bytes, status: int):  # type: ignore
+    def make_response(content: bytes, status: int) -> Any:  # type: ignore
         return (content, status)
 
 
@@ -72,9 +68,9 @@ class Phinehas:
         app: Optional[Any] = None,
         storage: Optional[BanStore] = None,
         ttl: Optional[int] = 3600,
-        action: BanAction = "terminate",
+        action: Optional[BanAction] = None,
         custom_traps: Optional[List[str]] = None,
-        exclude_defaults: bool = False,
+        exclude_defaults: Optional[bool] = None,
         allow_list: Optional[List[str]] = None,
         proxy_trust: bool = False,
         proxy_header: Optional[str] = None,
@@ -82,31 +78,31 @@ class Phinehas:
         logging_enabled: bool = True,
         logging_format: LogFormat = "structured",
         on_strike: Optional[StrikeCallback] = None,
+        console: Optional[Union[ConsoleConfig, Dict[str, Any]]] = None,
     ) -> None:
-        self.ttl = ttl
-        self.action = action
-        self.allow_list = allow_list if allow_list is not None else ["127.0.0.1", "::1"]
         self.proxy_trust = proxy_trust
         self.proxy_header = proxy_header
         self.proxy_depth = proxy_depth
 
-        self.evaluator = ThreatEvaluator(
+        self.engine = PhinehasDefenseEngine(
+            storage=storage,
+            ttl=ttl,
+            action=action if action is not None else "terminate",
             custom_traps=custom_traps,
-            exclude_defaults=exclude_defaults,
-        )
-
-        self.logger = PhinehasLogger(
-            enabled=logging_enabled,
-            log_format=logging_format,
+            exclude_defaults=bool(exclude_defaults) if exclude_defaults is not None else False,
+            allow_list=allow_list,
+            logging_enabled=logging_enabled,
+            logging_format=logging_format,
             on_strike=on_strike,
+            console=console,
+            sdk_identifier="phinehas-flask@1.0.0",
+            explicit_action=action is not None,
+            explicit_ttl=ttl != 3600,
+            explicit_exclude_defaults=exclude_defaults is not None,
         )
-
-        if storage is not None:
-            self.store = storage
-            self.store_name = storage.__class__.__name__.lower()
-        else:
-            self.store = MemoryStore(default_ttl_seconds=ttl)
-            self.store_name = "memory"
+        self.store = self.engine.store
+        self.evaluator = self.engine.evaluator
+        self.logger = self.engine.logger
 
         if app is not None:
             self.init_app(app)
@@ -114,15 +110,6 @@ class Phinehas:
     def init_app(self, app: Any) -> None:
         """Register the before_request hook on the Flask application."""
         app.before_request(self.intercept_request)
-
-    def _is_banned(self, ip: str) -> bool:
-        if isinstance(self.store, MemoryStore):
-            return self.store.is_banned_sync(ip)
-        return False
-
-    def _ban(self, ip: str, ttl: Optional[int]) -> None:
-        if isinstance(self.store, MemoryStore):
-            self.store.ban_sync(ip, ttl)
 
     def intercept_request(self, req: Optional[Any] = None) -> Optional[Any]:
         current_req = req or request
@@ -136,60 +123,20 @@ class Phinehas:
                 proxy_header=self.proxy_header,
                 proxy_depth=self.proxy_depth,
             )
-
-            # 1. Allowlist exemption check
-            if is_ip_allowed(client_ip, self.allow_list):
-                return None
-
             raw_path = getattr(current_req, "path", "/")
             method = getattr(current_req, "method", "GET")
             headers = dict(getattr(current_req, "headers", {}))
 
-            # 2. Check if IP is already banned
-            if self._is_banned(client_ip):
-                strike: StrikeEvent = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": method,
-                    "headers": headers,
-                    "ruleMatched": "explicit_trap",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("User-Agent"),
-                    host=headers.get("Host"),
-                )
-                return self._create_blocked_response()
-
-            # 3. Evaluate Request Path
-            result = self.evaluator.evaluate(raw_path)
-            if result.is_blocked and result.rule_matched:
-                self._ban(client_ip, self.ttl)
-
-                strike = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": method,
-                    "headers": headers,
-                    "ruleMatched": result.rule_matched,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("User-Agent"),
-                    host=headers.get("Host"),
-                )
+            decision = self.engine.evaluate_sync(
+                ip=client_ip,
+                path=raw_path,
+                method=method,
+                headers=headers,
+            )
+            if decision.is_blocked:
                 return self._create_blocked_response()
 
             return None
-
         except Exception:
             # Graceful Fail-Open
             return None
@@ -201,4 +148,20 @@ class Phinehas:
             resp.headers["Connection"] = "close"
             resp.headers["X-Phinehas-Verdict"] = "blocked"
             return resp
-        return (b"", 403, {"Content-Length": "0", "Connection": "close", "X-Phinehas-Verdict": "blocked"})
+        return (
+            b"",
+            403,
+            {"Content-Length": "0", "Connection": "close", "X-Phinehas-Verdict": "blocked"},
+        )
+
+    def verify(self, project_id_override: Optional[str] = None) -> Dict[str, Any]:
+        return self.engine.verify(project_id_override)
+
+    def sync(self) -> Optional[Dict[str, Any]]:
+        return self.engine.sync()
+
+    def flush(self) -> Optional[Dict[str, Any]]:
+        return self.engine.flush()
+
+    def close(self) -> None:
+        self.engine.close()

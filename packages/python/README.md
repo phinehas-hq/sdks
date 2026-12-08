@@ -312,6 +312,34 @@ def test_traversal_evasion_blocked(client):
 
 ---
 
+## 5.5 Optional Phinehas Console Integration
+
+Pass `console=ConsoleConfig(...)` (or Django `PHINEHAS = {"CONSOLE": {...}}`) to connect any FastAPI, Django, Flask, or WSGI app to the Phinehas Console while keeping zero-config autonomous protection whenever `api_key` is omitted:
+
+```python
+import os
+from phinehas import ConsoleConfig, PhinehasMiddleware
+
+app.add_middleware(
+    PhinehasMiddleware,
+    allow_list=["127.0.0.1", "10.0.0.0/8"],
+    console=ConsoleConfig(
+        api_key=os.getenv("PHINEHAS_API_KEY"),
+        project_id="prj_01JXYZ...",
+        service="fastapi-service",
+        environment="production",
+        sync_global_feed=True,
+        sync_settings=True,
+        batch_size=50,
+        flush_interval_ms=2000,
+    ),
+)
+```
+
+Every Python wrapper (`PhinehasMiddleware`, `PhinehasWSGIMiddleware`, `phinehas.django.PhinehasMiddleware`, and `Phinehas` Flask extension) also exposes `verify()`, `sync()`, `flush()`, and `close()` (async on FastAPI/Starlette, synchronous on WSGI/Django/Flask), and `is_ip_allowed()` supports IPv4/IPv6 CIDR blocks.
+
+---
+
 ## 6. Navigation
 
 * [Root SDK Documentation](../../README.md)

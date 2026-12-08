@@ -12,7 +12,9 @@ final readonly class StrikeEvent
         public string $method,
         public array $headers,
         public string $ruleMatched,
-        public string $timestamp
+        public string $timestamp,
+        public ?string $normalizedPath = null,
+        public string $source = 'local_rule',
     ) {}
 
     public function toArray(): array
@@ -20,9 +22,11 @@ final readonly class StrikeEvent
         return [
             'ip' => $this->ip,
             'path' => $this->path,
+            'normalizedPath' => $this->normalizedPath,
             'method' => $this->method,
             'headers' => $this->headers,
             'ruleMatched' => $this->ruleMatched,
+            'source' => $this->source,
             'timestamp' => $this->timestamp,
         ];
     }

@@ -4,13 +4,12 @@ Compatible with Gunicorn, uWSGI, Flask, Bottle, Falcon, and standard WSGI server
 """
 
 import time
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, Iterable, List, Optional
-from .evaluator import ThreatEvaluator
-from .fastapi import is_ip_allowed, normalize_ip
-from .logger import PhinehasLogger
-from .store import BanStore, MemoryStore
-from .types import BanAction, LogFormat, StrikeCallback, StrikeEvent
+from typing import Any, Callable, Dict, Iterable, List, Optional, Union
+
+from .defense import PhinehasDefenseEngine
+from .ip import normalize_ip
+from .store import BanStore
+from .types import BanAction, ConsoleConfig, LogFormat, StrikeCallback
 
 
 def extract_wsgi_headers(environ: Dict[str, Any]) -> Dict[str, str]:
@@ -73,9 +72,9 @@ class PhinehasWSGIMiddleware:
         app: Any,
         storage: Optional[BanStore] = None,
         ttl: Optional[int] = 3600,
-        action: BanAction = "terminate",
+        action: Optional[BanAction] = None,
         custom_traps: Optional[List[str]] = None,
-        exclude_defaults: bool = False,
+        exclude_defaults: Optional[bool] = None,
         allow_list: Optional[List[str]] = None,
         proxy_trust: bool = False,
         proxy_header: Optional[str] = None,
@@ -83,41 +82,32 @@ class PhinehasWSGIMiddleware:
         logging_enabled: bool = True,
         logging_format: LogFormat = "structured",
         on_strike: Optional[StrikeCallback] = None,
+        console: Optional[Union[ConsoleConfig, Dict[str, Any]]] = None,
     ) -> None:
         self.app = app
-        self.ttl = ttl
-        self.action = action
-        self.allow_list = allow_list if allow_list is not None else ["127.0.0.1", "::1"]
         self.proxy_trust = proxy_trust
         self.proxy_header = proxy_header
         self.proxy_depth = proxy_depth
 
-        self.evaluator = ThreatEvaluator(
+        self.engine = PhinehasDefenseEngine(
+            storage=storage,
+            ttl=ttl,
+            action=action if action is not None else "terminate",
             custom_traps=custom_traps,
-            exclude_defaults=exclude_defaults,
-        )
-
-        self.logger = PhinehasLogger(
-            enabled=logging_enabled,
-            log_format=logging_format,
+            exclude_defaults=bool(exclude_defaults) if exclude_defaults is not None else False,
+            allow_list=allow_list,
+            logging_enabled=logging_enabled,
+            logging_format=logging_format,
             on_strike=on_strike,
+            console=console,
+            sdk_identifier="phinehas-wsgi@1.0.0",
+            explicit_action=action is not None,
+            explicit_ttl=ttl != 3600,
+            explicit_exclude_defaults=exclude_defaults is not None,
         )
-
-        if storage is not None:
-            self.store = storage
-            self.store_name = storage.__class__.__name__.lower()
-        else:
-            self.store = MemoryStore(default_ttl_seconds=ttl)
-            self.store_name = "memory"
-
-    def _is_banned_sync(self, ip: str) -> bool:
-        if isinstance(self.store, MemoryStore):
-            return self.store.is_banned_sync(ip)
-        return False
-
-    def _ban_sync(self, ip: str, ttl: Optional[int]) -> None:
-        if isinstance(self.store, MemoryStore):
-            self.store.ban_sync(ip, ttl)
+        self.store = self.engine.store
+        self.evaluator = self.engine.evaluator
+        self.logger = self.engine.logger
 
     def __call__(
         self,
@@ -133,65 +123,26 @@ class PhinehasWSGIMiddleware:
                 proxy_header=self.proxy_header,
                 proxy_depth=self.proxy_depth,
             )
-
-            # 1. Allowlist exemption check
-            if is_ip_allowed(client_ip, self.allow_list):
-                return self.app(environ, start_response)
-
             raw_path = environ.get("PATH_INFO", "/")
+            decision = self.engine.evaluate_sync(
+                ip=client_ip,
+                path=raw_path,
+                method=environ.get("REQUEST_METHOD", "GET"),
+                headers=headers,
+            )
 
-            # 2. Check if IP is already banned
-            if self._is_banned_sync(client_ip):
-                strike: StrikeEvent = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": environ.get("REQUEST_METHOD", "GET"),
-                    "headers": headers,
-                    "ruleMatched": "explicit_trap",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
-                return self._enforce_action(start_response)
-
-            # 3. Evaluate Request Path
-            result = self.evaluator.evaluate(raw_path)
-            if result.is_blocked and result.rule_matched:
-                self._ban_sync(client_ip, self.ttl)
-
-                strike = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": environ.get("REQUEST_METHOD", "GET"),
-                    "headers": headers,
-                    "ruleMatched": result.rule_matched,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
-                return self._enforce_action(start_response)
+            if decision.is_blocked:
+                return self._enforce_action(start_response, decision.action)
 
             return self.app(environ, start_response)
-
         except Exception:
             # Graceful Fail-Open
             return self.app(environ, start_response)
 
-    def _enforce_action(self, start_response: Callable[..., Any]) -> Iterable[bytes]:
-        if self.action == "terminate":
-            # In WSGI, terminate immediately with zero bytes and close connection
+    def _enforce_action(
+        self, start_response: Callable[..., Any], action: BanAction
+    ) -> Iterable[bytes]:
+        if action == "terminate":
             start_response(
                 "403 Forbidden",
                 [
@@ -203,7 +154,7 @@ class PhinehasWSGIMiddleware:
             )
             return [b""]
 
-        if self.action == "reject":
+        if action == "reject":
             start_response(
                 "403 Forbidden",
                 [
@@ -215,8 +166,7 @@ class PhinehasWSGIMiddleware:
             )
             return [b""]
 
-        if self.action == "tarpit":
-            # Hold thread and return 403
+        if action == "tarpit":
             time.sleep(5)
             start_response(
                 "403 Forbidden",
@@ -230,3 +180,15 @@ class PhinehasWSGIMiddleware:
             return [b""]
 
         return [b""]
+
+    def verify(self, project_id_override: Optional[str] = None) -> Dict[str, Any]:
+        return self.engine.verify(project_id_override)
+
+    def sync(self) -> Optional[Dict[str, Any]]:
+        return self.engine.sync()
+
+    def flush(self) -> Optional[Dict[str, Any]]:
+        return self.engine.flush()
+
+    def close(self) -> None:
+        self.engine.close()

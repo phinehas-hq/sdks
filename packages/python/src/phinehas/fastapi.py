@@ -4,35 +4,20 @@ Specification: Section 5.4
 """
 
 import asyncio
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple
-from .evaluator import ThreatEvaluator
-from .logger import PhinehasLogger
-from .store import BanStore, MemoryStore, RedisStore
-from .types import BanAction, LogFormat, StrikeCallback, StrikeEvent
+from typing import Any, Callable, Dict, List, Optional, Union
 
+from .defense import PhinehasDefenseEngine
+from .ip import is_ip_allowed, normalize_ip
+from .store import BanStore
+from .types import BanAction, ConsoleConfig, LogFormat, StrikeCallback
 
-def normalize_ip(ip: str) -> str:
-    if not ip:
-        return "127.0.0.1"
-    cleaned = ip.strip()
-    if cleaned.startswith("::ffff:"):
-        cleaned = cleaned[7:]
-    return cleaned
-
-
-def is_ip_allowed(ip: str, allow_list: List[str]) -> bool:
-    normalized = normalize_ip(ip)
-    for allowed in allow_list:
-        norm_allowed = normalize_ip(allowed)
-        if normalized == norm_allowed:
-            return True
-        if (
-            normalized in ("127.0.0.1", "::1")
-            and norm_allowed in ("127.0.0.1", "::1", "localhost")
-        ):
-            return True
-    return False
+__all__ = [
+    "PhinehasMiddleware",
+    "extract_asgi_headers",
+    "extract_client_ip",
+    "is_ip_allowed",
+    "normalize_ip",
+]
 
 
 def extract_asgi_headers(scope: Dict[str, Any]) -> Dict[str, str]:
@@ -60,23 +45,19 @@ def extract_client_ip(
     if not proxy_trust:
         return socket_ip
 
-    # 1. Custom proxy header
     if proxy_header:
         custom_val = headers.get(proxy_header.lower())
         if custom_val:
             return normalize_ip(custom_val.split(",")[0].strip())
 
-    # 2. Cloudflare header
     cf_ip = headers.get("cf-connecting-ip")
     if cf_ip:
         return normalize_ip(cf_ip.split(",")[0].strip())
 
-    # 3. X-Real-IP
     real_ip = headers.get("x-real-ip")
     if real_ip:
         return normalize_ip(real_ip.strip())
 
-    # 4. X-Forwarded-For with depth
     xff = headers.get("x-forwarded-for")
     if xff:
         ips = [normalize_ip(item.strip()) for item in xff.split(",")]
@@ -100,9 +81,9 @@ class PhinehasMiddleware:
         storage: Optional[BanStore] = None,
         redis_client: Optional[Any] = None,
         ttl: Optional[int] = 3600,
-        action: BanAction = "terminate",
+        action: Optional[BanAction] = None,
         custom_traps: Optional[List[str]] = None,
-        exclude_defaults: bool = False,
+        exclude_defaults: Optional[bool] = None,
         allow_list: Optional[List[str]] = None,
         proxy_trust: bool = False,
         proxy_header: Optional[str] = None,
@@ -110,36 +91,33 @@ class PhinehasMiddleware:
         logging_enabled: bool = True,
         logging_format: LogFormat = "structured",
         on_strike: Optional[StrikeCallback] = None,
+        console: Optional[Union[ConsoleConfig, Dict[str, Any]]] = None,
     ) -> None:
         self.app = app
-        self.ttl = ttl
-        self.action = action
-        self.allow_list = allow_list if allow_list is not None else ["127.0.0.1", "::1"]
         self.proxy_trust = proxy_trust
         self.proxy_header = proxy_header
         self.proxy_depth = proxy_depth
 
-        self.evaluator = ThreatEvaluator(
+        self.engine = PhinehasDefenseEngine(
+            storage=storage,
+            redis_client=redis_client,
+            ttl=ttl,
+            action=action if action is not None else "terminate",
             custom_traps=custom_traps,
-            exclude_defaults=exclude_defaults,
-        )
-
-        self.logger = PhinehasLogger(
-            enabled=logging_enabled,
-            log_format=logging_format,
+            exclude_defaults=bool(exclude_defaults) if exclude_defaults is not None else False,
+            allow_list=allow_list,
+            logging_enabled=logging_enabled,
+            logging_format=logging_format,
             on_strike=on_strike,
+            console=console,
+            sdk_identifier="phinehas-fastapi@1.0.0",
+            explicit_action=action is not None,
+            explicit_ttl=ttl != 3600,
+            explicit_exclude_defaults=exclude_defaults is not None,
         )
-
-        # Storage initialization
-        if storage is not None:
-            self.store = storage
-            self.store_name = storage.__class__.__name__.lower()
-        elif redis_client is not None:
-            self.store = RedisStore(client=redis_client, default_ttl_seconds=ttl)
-            self.store_name = "redis"
-        else:
-            self.store = MemoryStore(default_ttl_seconds=ttl)
-            self.store_name = "memory"
+        self.store = self.engine.store
+        self.evaluator = self.engine.evaluator
+        self.logger = self.engine.logger
 
     async def __call__(
         self,
@@ -160,73 +138,30 @@ class PhinehasMiddleware:
                 proxy_header=self.proxy_header,
                 proxy_depth=self.proxy_depth,
             )
-
-            # 1. Allowlist exemption check
-            if is_ip_allowed(client_ip, self.allow_list):
-                await self.app(scope, receive, send)
-                return
-
             raw_path = scope.get("path", "/")
+            decision = await self.engine.evaluate_async(
+                ip=client_ip,
+                path=raw_path,
+                method=scope.get("method", "GET"),
+                headers=headers,
+            )
 
-            # 2. Check if IP is already banned
-            if await self.store.is_banned(client_ip):
-                strike: StrikeEvent = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": scope.get("method", "GET"),
-                    "headers": headers,
-                    "ruleMatched": "explicit_trap",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
-                await self._enforce_action(send)
+            if decision.is_blocked:
+                await self._enforce_action(send, decision.action)
                 return
 
-            # 3. Evaluate Request Path
-            result = self.evaluator.evaluate(raw_path)
-            if result.is_blocked and result.rule_matched:
-                await self.store.ban(client_ip, self.ttl)
-
-                strike = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": scope.get("method", "GET"),
-                    "headers": headers,
-                    "ruleMatched": result.rule_matched,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
-                await self._enforce_action(send)
-                return
-
-            # Clean request: hand off to application
             await self.app(scope, receive, send)
-
         except Exception:
             # Graceful Fail-Open: security checks must never bring down host app
             await self.app(scope, receive, send)
 
-    async def _enforce_action(self, send: Callable[[Dict[str, Any]], Any]) -> None:
-        if self.action == "terminate":
-            # Immediately close the ASGI connection without emitting an HTTP response
-            # In ASGI servers (Uvicorn/Hypercorn), returning without response.start severs connection
+    async def _enforce_action(
+        self, send: Callable[[Dict[str, Any]], Any], action: BanAction
+    ) -> None:
+        if action == "terminate":
             return
 
-        if self.action == "reject":
+        if action == "reject":
             await send(
                 {
                     "type": "http.response.start",
@@ -238,16 +173,10 @@ class PhinehasMiddleware:
                     ],
                 }
             )
-            await send(
-                {
-                    "type": "http.response.body",
-                    "body": b"",
-                    "more_body": False,
-                }
-            )
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
             return
 
-        if self.action == "tarpit":
+        if action == "tarpit":
             await send(
                 {
                     "type": "http.response.start",
@@ -259,20 +188,19 @@ class PhinehasMiddleware:
                     ],
                 }
             )
-            # Drip 1 byte every 10 seconds to exhaust crawler connection pools
-            for _ in range(6):  # Drip for up to 60 seconds
+            for _ in range(6):
                 await asyncio.sleep(10)
-                await send(
-                    {
-                        "type": "http.response.body",
-                        "body": b" ",
-                        "more_body": True,
-                    }
-                )
-            await send(
-                {
-                    "type": "http.response.body",
-                    "body": b"",
-                    "more_body": False,
-                }
-            )
+                await send({"type": "http.response.body", "body": b" ", "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def verify(self, project_id_override: Optional[str] = None) -> Dict[str, Any]:
+        return await self.engine.verify_async(project_id_override)
+
+    async def sync(self) -> Optional[Dict[str, Any]]:
+        return await self.engine.sync_async()
+
+    async def flush(self) -> Optional[Dict[str, Any]]:
+        return await self.engine.flush_async()
+
+    async def close(self) -> None:
+        await self.engine.close_async()

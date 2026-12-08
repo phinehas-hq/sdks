@@ -19,6 +19,11 @@ export {
 // Re-export core contracts
 export type {
   PhinehasOptions,
+  ConsoleOptions,
+  VerifyKeyResponse,
+  SyncedProjectSettings,
+  SdkSyncResponse,
+  IngestBatchResponse,
   StrikeEvent,
   BanAction,
   BanStore,
@@ -26,5 +31,6 @@ export type {
   HoneypotsOptions,
   ProxyOptions,
   LoggingOptions,
-  RuleMatched
+  RuleMatched,
+  VerdictSource
 } from '@phinehas/core';

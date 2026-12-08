@@ -10,11 +10,18 @@ export { PHINEHAS_OPTIONS } from './constants.ts';
 // Re-export core options and contracts
 export type {
   PhinehasOptions,
+  ConsoleOptions,
+  VerifyKeyResponse,
+  SyncedProjectSettings,
+  SdkSyncResponse,
+  IngestBatchResponse,
   StrikeEvent,
   BanAction,
   BanStore,
   StorageOptions,
   HoneypotsOptions,
   ProxyOptions,
-  LoggingOptions
+  LoggingOptions,
+  RuleMatched,
+  VerdictSource
 } from '@phinehas/core';

@@ -5,35 +5,28 @@ declare(strict_types=1);
 namespace Phinehas\Laravel;
 
 use Closure;
-use DateTimeImmutable;
-use DateTimeZone;
-use Phinehas\Logger;
-use Phinehas\Normalizer;
+use Phinehas\ConsoleConfig;
+use Phinehas\DefenseEngine;
+use Phinehas\IpMatcher;
 use Phinehas\Store\BanStoreInterface;
 use Phinehas\Store\MemoryStore;
-use Phinehas\StrikeEvent;
-use Phinehas\ThreatEvaluator;
 use Throwable;
 
 final class PhinehasMiddleware
 {
     private static ?BanStoreInterface $store = null;
-    private ThreatEvaluator $evaluator;
-    private Logger $logger;
-    private string $action;
-    private ?int $ttl;
-    private array $allowList;
+    private DefenseEngine $engine;
     private bool $proxyTrust;
     private ?string $proxyHeader;
     private int $proxyDepth;
 
-    public function __construct(?BanStoreInterface $customStore = null)
+    public function __construct(?BanStoreInterface $customStore = null, ?array $configOverride = null)
     {
-        $config = function_exists('config') ? (array) config('phinehas', []) : [];
+        $config = $configOverride ?? (function_exists('config') ? (array) config('phinehas', []) : []);
 
-        $this->action = $config['action'] ?? 'reject';
-        $this->ttl = isset($config['ttl']) ? (int) $config['ttl'] : 86400;
-        $this->allowList = $config['allow_list'] ?? ['127.0.0.1', '::1'];
+        $action = isset($config['action']) ? (string) $config['action'] : null;
+        $ttl = isset($config['ttl']) ? (int) $config['ttl'] : null;
+        $allowList = $config['allow_list'] ?? null;
 
         $proxy = $config['proxy'] ?? [];
         $this->proxyTrust = (bool) ($proxy['trust'] ?? false);
@@ -41,20 +34,34 @@ final class PhinehasMiddleware
         $this->proxyDepth = (int) ($proxy['depth'] ?? 0);
 
         $customTraps = $config['custom_traps'] ?? [];
-        $excludeDefaults = (bool) ($config['exclude_defaults'] ?? false);
-        $this->evaluator = new ThreatEvaluator($customTraps, $excludeDefaults);
-
+        $excludeDefaults = array_key_exists('exclude_defaults', $config)
+            ? (bool) $config['exclude_defaults']
+            : null;
         $logging = $config['logging'] ?? [];
-        $this->logger = new Logger(
-            enabled: (bool) ($logging['enabled'] ?? true),
-            format: $logging['format'] ?? 'structured'
-        );
 
         if ($customStore !== null) {
             self::$store = $customStore;
         } elseif (self::$store === null) {
-            self::$store = new MemoryStore(defaultTtlSeconds: $this->ttl);
+            self::$store = new MemoryStore(defaultTtlSeconds: $ttl ?? 86400);
         }
+
+        $rawConsole = $config['console'] ?? null;
+        $console = $rawConsole instanceof ConsoleConfig
+            ? $rawConsole
+            : (is_array($rawConsole) ? ConsoleConfig::fromArray($rawConsole) : null);
+
+        $this->engine = new DefenseEngine(
+            store: self::$store,
+            action: $action,
+            ttl: $ttl,
+            customTraps: $customTraps,
+            excludeDefaults: $excludeDefaults,
+            allowList: $allowList,
+            loggingEnabled: (bool) ($logging['enabled'] ?? true),
+            loggingFormat: (string) ($logging['format'] ?? 'structured'),
+            console: $console,
+            sdkIdentifier: 'phinehas-laravel@1.0.0',
+        );
     }
 
     public static function getStore(): BanStoreInterface
@@ -63,31 +70,6 @@ final class PhinehasMiddleware
             self::$store = new MemoryStore();
         }
         return self::$store;
-    }
-
-    private function normalizeIp(string $ip): string
-    {
-        $cleaned = trim($ip);
-        if (str_starts_with($cleaned, '::ffff:')) {
-            $cleaned = substr($cleaned, 7);
-        }
-        return $cleaned;
-    }
-
-    private function isIpAllowed(string $ip): bool
-    {
-        $norm = $this->normalizeIp($ip);
-        foreach ($this->allowList as $allowed) {
-            $normAllowed = $this->normalizeIp($allowed);
-            if ($norm === $normAllowed) {
-                return true;
-            }
-            if (($norm === '127.0.0.1' || $norm === '::1') &&
-                ($normAllowed === '127.0.0.1' || $normAllowed === '::1' || $normAllowed === 'localhost')) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private function extractClientIp(mixed $request): string
@@ -100,38 +82,30 @@ final class PhinehasMiddleware
         }
 
         if (!$this->proxyTrust) {
-            return $this->normalizeIp($socketIp);
+            return IpMatcher::normalizeIp($socketIp);
         }
 
-        // 1. Custom proxy header
         if ($this->proxyHeader !== null && is_object($request) && method_exists($request, 'header')) {
             $customVal = $request->header($this->proxyHeader);
             if (is_string($customVal) && trim($customVal) !== '') {
-                return $this->normalizeIp(explode(',', $customVal)[0]);
+                return IpMatcher::normalizeIp(explode(',', $customVal)[0]);
             }
         }
 
-        // 2. Cloudflare header
         if (is_object($request) && method_exists($request, 'header')) {
             $cf = $request->header('cf-connecting-ip');
             if (is_string($cf) && trim($cf) !== '') {
-                return $this->normalizeIp(explode(',', $cf)[0]);
+                return IpMatcher::normalizeIp(explode(',', $cf)[0]);
             }
         }
 
-        return $this->normalizeIp($socketIp);
+        return IpMatcher::normalizeIp($socketIp);
     }
 
     public function handle(mixed $request, Closure $next): mixed
     {
         try {
             $clientIp = $this->extractClientIp($request);
-
-            // 1. Check AllowList exemption
-            if ($this->isIpAllowed($clientIp)) {
-                return $next($request);
-            }
-
             $rawPath = '/';
             if (is_object($request)) {
                 if (method_exists($request, 'path')) {
@@ -140,36 +114,12 @@ final class PhinehasMiddleware
                     $rawPath = (string) parse_url((string) $request->getRequestUri(), PHP_URL_PATH);
                 }
             }
+            $method = is_object($request) && method_exists($request, 'method')
+                ? (string) $request->method()
+                : 'GET';
 
-            // 2. Check if IP is actively banned
-            $store = self::getStore();
-            if ($store->isBanned($clientIp)) {
-                $strike = new StrikeEvent(
-                    ip: $clientIp,
-                    path: $rawPath,
-                    method: is_object($request) && method_exists($request, 'method') ? (string) $request->method() : 'GET',
-                    headers: [],
-                    ruleMatched: 'explicit_trap',
-                    timestamp: (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format(DateTimeImmutable::ATOM)
-                );
-                $this->logger->logStrike($strike, $this->action, 'memory', $this->ttl);
-                return $this->enforceAction();
-            }
-
-            // 3. Evaluate Request Path
-            $result = $this->evaluator->evaluate($rawPath);
-            if ($result['is_blocked']) {
-                $store->ban($clientIp, $this->ttl);
-
-                $strike = new StrikeEvent(
-                    ip: $clientIp,
-                    path: $rawPath,
-                    method: is_object($request) && method_exists($request, 'method') ? (string) $request->method() : 'GET',
-                    headers: [],
-                    ruleMatched: $result['rule_matched'],
-                    timestamp: (new DateTimeImmutable('now', new DateTimeZone('UTC')))->format(DateTimeImmutable::ATOM)
-                );
-                $this->logger->logStrike($strike, $this->action, 'memory', $this->ttl);
+            $decision = $this->engine->evaluateRequest($clientIp, $rawPath, $method);
+            if ($decision['is_blocked']) {
                 return $this->enforceAction();
             }
 
@@ -178,6 +128,31 @@ final class PhinehasMiddleware
             // Fail-open: security inspection must never take down host application
             return $next($request);
         }
+    }
+
+    public function terminate(mixed $request = null, mixed $response = null): void
+    {
+        $this->engine->flush();
+    }
+
+    public function verify(?string $projectIdOverride = null): array
+    {
+        return $this->engine->verify($projectIdOverride);
+    }
+
+    public function sync(): ?array
+    {
+        return $this->engine->sync();
+    }
+
+    public function flush(): ?array
+    {
+        return $this->engine->flush();
+    }
+
+    public function close(): void
+    {
+        $this->engine->close();
     }
 
     private function enforceAction(): mixed

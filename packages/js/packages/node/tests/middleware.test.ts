@@ -201,3 +201,92 @@ test('Node Middleware: AllowList Exemption & RFC 8615 Pass-Through', async () =>
   assert.strictEqual(allowedNextCalled, true, 'Allowlisted IP must bypass checks');
   assert.strictEqual(allowedRes.socket.destroyed, false);
 });
+
+test('Node Middleware: Console Verify, Sync, Whitelist Precedence & Strike Flush', async () => {
+  let flushedCount = 0;
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/v1/ingest/verify')) {
+      return new Response(
+        JSON.stringify({
+          valid: true,
+          project_id: 'prj_node',
+          workspace_id: 'ws_1',
+          environment: 'production',
+          plan: 'free',
+          retention_days: 2,
+          monthly_limit: 20000,
+          monthly_used: 1,
+          config_version: 1,
+          server_time: '2026-12-08T19:00:00Z'
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v1/sdk/sync')) {
+      return new Response(
+        JSON.stringify({
+          etag: '"node-1"',
+          config_version: 1,
+          settings: {
+            whitelist: ['10.0.0.0/8'],
+            custom_traps: ['/node-secret'],
+            exclude_default_traps: false,
+            default_action: 'reject',
+            ban_duration_seconds: 600,
+            global_feed_enabled: true
+          },
+          global_ips: ['45.155.205.70'],
+          global_feed_paused: false,
+          sync_interval_seconds: 60
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v1/ingest/strikes')) {
+      const payload = JSON.parse(String(init?.body));
+      flushedCount += payload.events.length;
+      return new Response(
+        JSON.stringify({ accepted: payload.events.length, deduplicated: 0, quota_remaining: 19999 }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const middleware = phinehas({
+    allowList: [],
+    logging: { enabled: false },
+    console: {
+      apiKey: 'phn_live_node',
+      endpoint: 'https://ingest.test.local',
+      fetchImpl: mockFetch,
+      flushIntervalMs: 60_000,
+      syncIntervalMs: 60_000
+    }
+  });
+
+  const verified = await middleware.verify();
+  assert.strictEqual(verified.project_id, 'prj_node');
+  await middleware.sync();
+
+  // Remote CIDR whitelist allows /node-secret
+  const { req: wlReq, res: wlRes } = createMockContext('/node-secret', {}, '10.1.2.3');
+  let wlNext = false;
+  await middleware(wlReq, wlRes as any, () => {
+    wlNext = true;
+  });
+  assert.strictEqual(wlNext, true);
+
+  // Synced global_ips blocks clean path & emits strike
+  const { req: feedReq, res: feedRes } = createMockContext('/home', {}, '45.155.205.70');
+  let feedNext = false;
+  await middleware(feedReq, feedRes as any, () => {
+    feedNext = true;
+  });
+  assert.strictEqual(feedNext, false);
+  assert.strictEqual(feedRes.statusCode, 403);
+
+  await middleware.close();
+  assert.strictEqual(flushedCount, 1);
+});

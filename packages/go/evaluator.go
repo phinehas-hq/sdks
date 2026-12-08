@@ -39,6 +39,15 @@ func NewThreatEvaluator(customTraps []string, excludeDefaults bool) *ThreatEvalu
 
 // Evaluate analyzes a raw path against the Phinehas detection pipeline.
 func (e *ThreatEvaluator) Evaluate(rawPath string) EvaluationResult {
+	return e.EvaluateWithRemote(rawPath, nil, nil)
+}
+
+// EvaluateWithRemote merges local and synced custom traps/default overrides safely.
+func (e *ThreatEvaluator) EvaluateWithRemote(
+	rawPath string,
+	extraCustomTraps []string,
+	excludeDefaultsOverride *bool,
+) EvaluationResult {
 	normalized := NormalizePath(rawPath)
 
 	// 1. Check RFC 8615 Wildcard Rule
@@ -51,7 +60,7 @@ func (e *ThreatEvaluator) Evaluate(rawPath string) EvaluationResult {
 		}
 	}
 
-	// 2. Check Custom Honeypots
+	// 2. Check Custom Honeypots (local + remote)
 	for custom := range e.customTraps {
 		if normalized == custom || strings.HasPrefix(normalized, custom+"/") {
 			return EvaluationResult{
@@ -60,6 +69,24 @@ func (e *ThreatEvaluator) Evaluate(rawPath string) EvaluationResult {
 				RuleMatched:    RuleCustomTrap,
 				Reason:         "Matched custom honeypot trap: " + custom,
 			}
+		}
+	}
+	for _, rawCustom := range extraCustomTraps {
+		custom := NormalizePath(rawCustom)
+		if normalized == custom || strings.HasPrefix(normalized, custom+"/") {
+			return EvaluationResult{
+				IsBlocked:      true,
+				NormalizedPath: normalized,
+				RuleMatched:    RuleCustomTrap,
+				Reason:         "Matched remote custom honeypot trap: " + custom,
+			}
+		}
+	}
+
+	if excludeDefaultsOverride != nil && *excludeDefaultsOverride {
+		return EvaluationResult{
+			IsBlocked:      false,
+			NormalizedPath: normalized,
 		}
 	}
 

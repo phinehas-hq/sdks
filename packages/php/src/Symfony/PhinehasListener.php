@@ -4,29 +4,33 @@ declare(strict_types=1);
 
 namespace Phinehas\Symfony;
 
-use Phinehas\Normalizer;
+use Phinehas\ConsoleConfig;
+use Phinehas\DefenseEngine;
 use Phinehas\Store\BanStoreInterface;
-use Phinehas\Store\MemoryStore;
-use Phinehas\ThreatEvaluator;
 use Throwable;
 
 final class PhinehasListener
 {
-    private ThreatEvaluator $evaluator;
-    private BanStoreInterface $store;
-    private array $allowList;
-    private int $ttl;
+    private DefenseEngine $engine;
 
     public function __construct(
         ?BanStoreInterface $store = null,
         array $allowList = ['127.0.0.1', '::1'],
         int $ttl = 86400,
-        array $customTraps = []
+        array $customTraps = [],
+        ConsoleConfig|array|null $console = null,
+        bool $loggingEnabled = true,
     ) {
-        $this->store = $store ?? new MemoryStore(defaultTtlSeconds: $ttl);
-        $this->allowList = $allowList;
-        $this->ttl = $ttl;
-        $this->evaluator = new ThreatEvaluator($customTraps);
+        $this->engine = new DefenseEngine(
+            store: $store,
+            action: 'reject',
+            ttl: $ttl,
+            customTraps: $customTraps,
+            allowList: $allowList,
+            loggingEnabled: $loggingEnabled,
+            console: $console,
+            sdkIdentifier: 'phinehas-symfony@1.0.0',
+        );
     }
 
     public function onKernelRequest(mixed $event): void
@@ -38,21 +42,11 @@ final class PhinehasListener
 
             $request = $event->getRequest();
             $clientIp = method_exists($request, 'getClientIp') ? (string) $request->getClientIp() : '127.0.0.1';
-
-            if (in_array($clientIp, $this->allowList, true)) {
-                return;
-            }
-
             $rawPath = method_exists($request, 'getPathInfo') ? (string) $request->getPathInfo() : '/';
+            $method = method_exists($request, 'getMethod') ? (string) $request->getMethod() : 'GET';
 
-            if ($this->store->isBanned($clientIp)) {
-                $this->blockEvent($event);
-                return;
-            }
-
-            $result = $this->evaluator->evaluate($rawPath);
-            if ($result['is_blocked']) {
-                $this->store->ban($clientIp, $this->ttl);
+            $decision = $this->engine->evaluateRequest($clientIp, $rawPath, $method);
+            if ($decision['is_blocked']) {
                 $this->blockEvent($event);
             }
         } catch (Throwable) {
@@ -60,9 +54,33 @@ final class PhinehasListener
         }
     }
 
+    public function onKernelTerminate(mixed $event = null): void
+    {
+        $this->engine->flush();
+    }
+
+    public function verify(?string $projectIdOverride = null): array
+    {
+        return $this->engine->verify($projectIdOverride);
+    }
+
+    public function sync(): ?array
+    {
+        return $this->engine->sync();
+    }
+
+    public function flush(): ?array
+    {
+        return $this->engine->flush();
+    }
+
+    public function close(): void
+    {
+        $this->engine->close();
+    }
+
     private function blockEvent(mixed $event): void
     {
-        // If Symfony Response class is available, set 403 Response on event
         if (class_exists('\\Symfony\\Component\\HttpFoundation\\Response') && method_exists($event, 'setResponse')) {
             $response = new \Symfony\Component\HttpFoundation\Response('', 403, [
                 'Content-Type' => 'text/plain',

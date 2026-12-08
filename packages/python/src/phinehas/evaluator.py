@@ -3,7 +3,8 @@ Phinehas Threat Detection Evaluator
 Specification: Section 2
 """
 
-from typing import List, Optional, Set
+from typing import List, Optional, Sequence, Set
+
 from .normalizer import normalize_path
 from .traps import DEFAULT_EXPLICIT_TRAPS, RFC8615_PATTERN
 from .types import EvaluationResult
@@ -26,12 +27,17 @@ class ThreatEvaluator:
             trap for trap in self.explicit_traps if "." not in trap
         ]
 
-    def evaluate(self, raw_path: str) -> EvaluationResult:
+    def evaluate(
+        self,
+        raw_path: str,
+        extra_custom_traps: Optional[Sequence[str]] = None,
+        exclude_defaults_override: Optional[bool] = None,
+    ) -> EvaluationResult:
         """
         Evaluates a request path against the threat detection pipeline:
         1. Path Normalization (anti-bypass)
         2. RFC 8615 Wildcard Rule
-        3. Custom Honeypot Traps
+        3. Custom Honeypot Traps (local + synced remote traps)
         4. Explicit Non-Dot Traps Registry
         """
         normalized = normalize_path(raw_path)
@@ -45,7 +51,7 @@ class ThreatEvaluator:
                 reason=f"Matched RFC 8615 hidden path wildcard: {normalized}",
             )
 
-        # 2. Check Custom Honeypots
+        # 2. Check Custom Honeypots (local + remote)
         for custom in self.custom_traps:
             if normalized == custom or normalized.startswith(custom + "/"):
                 return EvaluationResult(
@@ -54,6 +60,19 @@ class ThreatEvaluator:
                     normalized_path=normalized,
                     reason=f"Matched custom honeypot trap: {custom}",
                 )
+        if extra_custom_traps:
+            for raw_custom in extra_custom_traps:
+                custom = normalize_path(raw_custom)
+                if normalized == custom or normalized.startswith(custom + "/"):
+                    return EvaluationResult(
+                        is_blocked=True,
+                        rule_matched="custom_trap",
+                        normalized_path=normalized,
+                        reason=f"Matched remote custom honeypot trap: {custom}",
+                    )
+
+        if exclude_defaults_override:
+            return EvaluationResult(is_blocked=False, normalized_path=normalized)
 
         # 3. Check Explicit Non-Dot Traps (Exact match)
         if normalized in self.explicit_traps:

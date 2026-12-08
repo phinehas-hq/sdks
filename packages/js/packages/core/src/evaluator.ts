@@ -26,10 +26,14 @@ export class ThreatEvaluator {
    * Evaluates a request path against the threat detection pipeline:
    * 1. Path Normalization (anti-bypass)
    * 2. RFC 8615 Wildcard Rule
-   * 3. Custom Honeypot Traps
-   * 4. Explicit Non-Dot Traps Registry
+   * 3. Custom Honeypot Traps (local + optional synced remote traps)
+   * 4. Explicit Non-Dot & Prefix Traps Registry
    */
-  public evaluate(rawPath: string): EvaluationResult {
+  public evaluate(
+    rawPath: string,
+    extraCustomTraps?: readonly string[],
+    excludeDefaultsOverride?: boolean
+  ): EvaluationResult {
     const normalized = normalizePath(rawPath);
 
     // 1. Check RFC 8615 Wildcard Rule
@@ -42,7 +46,7 @@ export class ThreatEvaluator {
       };
     }
 
-    // 2. Check Custom Honeypots
+    // 2. Check Custom Honeypots (Local U Synced)
     for (const custom of this.customTraps) {
       if (normalized === custom || normalized.startsWith(custom + '/')) {
         return {
@@ -52,6 +56,26 @@ export class ThreatEvaluator {
           reason: `Matched custom honeypot trap: ${custom}`
         };
       }
+    }
+    if (extraCustomTraps && extraCustomTraps.length > 0) {
+      for (const rawCustom of extraCustomTraps) {
+        const custom = normalizePath(rawCustom);
+        if (normalized === custom || normalized.startsWith(custom + '/')) {
+          return {
+            isBlocked: true,
+            ruleMatched: 'custom_trap',
+            normalizedPath: normalized,
+            reason: `Matched remote custom honeypot trap: ${custom}`
+          };
+        }
+      }
+    }
+
+    if (excludeDefaultsOverride) {
+      return {
+        isBlocked: false,
+        normalizedPath: normalized
+      };
     }
 
     // 3. Check Explicit Non-Dot Traps (Exact match or set lookup)

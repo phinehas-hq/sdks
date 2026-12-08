@@ -782,6 +782,23 @@ The following table provides the cross-ecosystem translation of every Phinehas c
 | `store` | `store` | `Store` | `Memory` | **Production** | In-memory $O(1)$ LRU (default) or distributed multi-node Redis with L1 read shielding. |
 | `tarpitDelayMs` | `tarpit_delay_ms` | `int` | `5000` | Optional | Sleep delay in milliseconds before connection termination when `action: "tarpit"`. |
 | `onStrike` / `logger` | `on_strike` / `logger` | `func` | `Stdout` | Optional | Custom structured logger / telemetry dispatcher for Datadog, Prometheus, or ELK. |
+| `console` | `console` | `Object` | `undefined` | Optional | Dedicated Phinehas Console & Ingestion config (`apiKey`/`api_key`, `projectId`/`project_id`, `service`, `environment`, `endpoint`, batching, ETag sync). Omit for 100% autonomous local mode. |
+
+### 4.1 Optional Phinehas Console & Ingestion Integration
+
+All Phinehas SDKs continue running **100% autonomously** when `console.apiKey` (`console.api_key` in Python/PHP) is omitted—zero external network calls are made. Supplying `console.apiKey` enables non-blocking strike telemetry batching (`POST /v1/ingest/strikes`), key verification (`POST /v1/ingest/verify`), and periodic ETag-cached project settings + Global Threat IP synchronization (`GET /v1/sdk/sync`):
+
+* **JS / TS:** `console: { apiKey: process.env.PHINEHAS_API_KEY, projectId: 'prj_...', service: 'billing-api' }` + `.verify()`, `.sync()`, `.flush()`, `.close()`
+* **Python:** `console=ConsoleConfig(api_key=os.getenv("PHINEHAS_API_KEY"), project_id="prj_...", service="billing-api")` + `.verify()`, `.sync()`, `.flush()`, `.close()`
+* **Go:** `Console: &phinehas.ConsoleConfig{ APIKey: os.Getenv("PHINEHAS_API_KEY"), ProjectID: "prj_...", Service: "billing-api" }` + `guard.Verify()`, `guard.Sync()`, `guard.Flush()`, `guard.Close()`
+* **PHP:** `'console' => ['api_key' => env('PHINEHAS_API_KEY'), 'project_id' => 'prj_...', 'service' => 'billing-api']` + `terminate()` / `verify()` / `sync()` / `flush()`
+
+**Evaluation Precedence & Fail-Open Guarantee:**
+1. Local `allowList` $\cup$ synced project `whitelist` (exact IPs & IPv4/IPv6 CIDR blocks) **always allow immediately**—overriding local bans and Global Threat IPs.
+2. Local `BanStore` (`MemoryStore` / `RedisStore`).
+3. Synced `global_ips` set (active only when `console.apiKey` is set, `syncGlobalFeed` is enabled, project `global_feed_enabled` is true, and `global_feed_paused` is false).
+4. `ThreatEvaluator` (RFC 8615 wildcard + local & synced `custom_traps` + built-in explicit traps).
+5. If `https://ingest.phinehas.dev` is unreachable, paused (`503`), or quota-limited (`429`), HTTP requests to your app are never delayed or failed.
 
 ---
 
@@ -833,16 +850,16 @@ All SDK implementations are strictly verified against canonical, language-agnost
 ### Running Compliance Tests Across All Languages
 
 ```bash
-# 1. Node.js / TypeScript Test Suite (21 tests)
-node --test packages/js/packages/*/tests/*.test.ts
+# 1. Node.js / TypeScript Test Suite (28 tests across core, node, next, nestjs)
+cd packages/js && yarn build && yarn test && cd ../..
 
-# 2. Python Test Suite (15 tests)
-python3 -m unittest discover -s packages/python/tests -p "test_*.py"
+# 2. Python Test Suite (19 tests)
+cd packages/python && PYTHONPATH=src pytest && cd ../..
 
-# 3. Golang Test Suite (9 tests)
-cd packages/go && go test -v ./... && cd ../..
+# 3. Golang Test Suite (11 tests)
+cd packages/go && go test -race -v ./... && cd ../..
 
-# 4. PHP Test Suite (7 tests)
+# 4. PHP Test Suite (10 tests)
 php packages/php/tests/run.php
 ```
 

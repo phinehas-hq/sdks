@@ -245,6 +245,29 @@ class PhinehasSecurityTest extends TestCase
 
 ---
 
+## 6.5 Optional Phinehas Console Integration
+
+Configure the `'console'` sub-array in `config/phinehas.php` (or pass `ConsoleConfig` / array to `DefenseEngine` or `Phinehas\Symfony\PhinehasListener`) to enable key verification (`POST /v1/ingest/verify`), ETag settings & Global Threat IP sync (`GET /v1/sdk/sync`), and strike batching (`POST /v1/ingest/strikes`):
+
+```php
+// config/phinehas.php
+'allow_list' => ['127.0.0.1', '::1', '10.0.0.0/8'],
+'console' => [
+    'api_key' => env('PHINEHAS_API_KEY'), // Omit for 100% autonomous local mode
+    'project_id' => env('PHINEHAS_PROJECT_ID'),
+    'service' => 'laravel-api',
+    'environment' => env('APP_ENV', 'production'),
+    'sync_global_feed' => true,
+    'sync_settings' => true,
+    'batch_size' => 50,
+    'cache_file' => storage_path('framework/cache/phinehas_sync.json'),
+],
+```
+
+`Phinehas\Laravel\PhinehasMiddleware::terminate()` and `Phinehas\Symfony\PhinehasListener::onKernelTerminate()` flush pending strike batches after the HTTP response is sent, and `verify()`, `sync()`, `flush()`, and `close()` are exposed across Laravel, Symfony, and `DefenseEngine`.
+
+---
+
 ## 7. Navigation
 
 * [Root SDK Documentation](../../README.md)

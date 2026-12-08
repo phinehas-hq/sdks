@@ -1,20 +1,24 @@
 /**
  * Phinehas Core Type Definitions
- * Specification Version: 1.2.0
+ * Specification Version: 1.3.0
  */
 
 export type BanAction = 'terminate' | 'reject' | 'tarpit';
 
 export type LogFormat = 'compact' | 'structured';
 
-export type RuleMatched = 'rfc8615_wildcard' | 'explicit_trap' | 'custom_trap';
+export type RuleMatched = 'rfc8615_wildcard' | 'explicit_trap' | 'custom_trap' | 'global_feed';
+
+export type VerdictSource = 'local_rule' | 'global_feed';
 
 export interface StrikeEvent {
   ip: string;
   path: string;
+  normalizedPath?: string;
   method: string;
   headers: Record<string, string>;
   ruleMatched: RuleMatched;
+  source?: VerdictSource;
   timestamp: string; // ISO 8601
 }
 
@@ -69,6 +73,23 @@ export interface LoggingOptions {
   onStrike?: (strike: StrikeEvent) => void;
 }
 
+export interface ConsoleOptions {
+  apiKey?: string;
+  projectId?: string;
+  service?: string;
+  environment?: string;
+  endpoint?: string;
+  syncGlobalFeed?: boolean;
+  syncSettings?: boolean;
+  syncIntervalMs?: number;
+  batchSize?: number;
+  flushIntervalMs?: number;
+  maxQueueSize?: number;
+  verifyOnStart?: boolean;
+  onSyncError?: (err: Error) => void;
+  fetchImpl?: typeof fetch;
+}
+
 export interface PhinehasOptions {
   storage?: StorageOptions;
   action?: BanAction;
@@ -76,6 +97,7 @@ export interface PhinehasOptions {
   allowList?: string[];
   proxy?: ProxyOptions;
   logging?: LoggingOptions;
+  console?: ConsoleOptions;
 }
 
 export interface EvaluationResult {
@@ -83,4 +105,64 @@ export interface EvaluationResult {
   ruleMatched?: RuleMatched;
   normalizedPath: string;
   reason?: string;
+}
+
+export interface VerifyKeyResponse {
+  valid: boolean;
+  project_id: string;
+  workspace_id: string;
+  environment: string;
+  plan: string;
+  retention_days: number;
+  monthly_limit: number;
+  monthly_used: number;
+  config_version: number;
+  server_time: string;
+}
+
+export interface SyncedProjectSettings {
+  whitelist: string[];
+  custom_traps: string[];
+  exclude_default_traps: boolean;
+  default_action: BanAction;
+  ban_duration_seconds: number;
+  global_feed_enabled: boolean;
+}
+
+export interface SdkSyncResponse {
+  etag: string;
+  config_version: number;
+  settings: SyncedProjectSettings;
+  global_ips: string[];
+  global_feed_paused: boolean;
+  sync_interval_seconds: number;
+}
+
+export interface IngestBatchResponse {
+  accepted: number;
+  deduplicated: number;
+  quota_remaining: number;
+}
+
+export interface IncomingStrikeEvent {
+  event_id: string;
+  timestamp: string;
+  event: string;
+  actor: {
+    ip: string;
+    user_agent?: string;
+  };
+  target: {
+    path: string;
+    normalized_path?: string;
+    method: string;
+    host?: string;
+  };
+  verdict: {
+    rule_matched: RuleMatched;
+    action_taken: BanAction;
+    ban_store?: string;
+    ban_ttl_seconds?: number;
+    source: VerdictSource;
+  };
 }

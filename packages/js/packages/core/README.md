@@ -260,6 +260,30 @@ export async function handleRequest(clientIp: string, rawUrl: string) {
 
 ---
 
+## 5.5 Optional Console Client, CIDR Matching & Unified Defense Engine
+
+`@phinehas/core` also exports `ConsoleClient`, `PhinehasDefenseEngine`, and cross-runtime `isIpAllowed(ip, allowList)` (IPv4/IPv6 exact & CIDR matching via pure `BigInt` math):
+
+```typescript
+import { PhinehasDefenseEngine, isIpAllowed } from '@phinehas/core';
+
+// Exact & CIDR allowlist evaluation (Node + Edge runtime safe)
+isIpAllowed('203.0.113.42', ['203.0.113.0/24']); // true
+
+// Full 4-step defense engine (stays 100% autonomous if console.apiKey is omitted)
+const engine = new PhinehasDefenseEngine({
+  console: {
+    apiKey: process.env.PHINEHAS_API_KEY,
+    projectId: 'prj_01JXYZ...',
+    service: 'edge-gateway',
+  },
+});
+await engine.verify();
+await engine.sync();
+```
+
+---
+
 ## 6. Navigation
 
 * [Root SDK Documentation](../../../../README.md)

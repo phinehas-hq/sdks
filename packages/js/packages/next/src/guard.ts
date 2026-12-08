@@ -4,16 +4,14 @@
  */
 
 import {
-  ThreatEvaluator,
-  MemoryStore,
-  RedisStore,
-  PhinehasLogger,
+  PhinehasDefenseEngine,
   type PhinehasOptions,
-  type BanStore,
-  type StrikeEvent,
-  type RuleMatched
+  type RuleMatched,
+  type VerifyKeyResponse,
+  type SdkSyncResponse,
+  type IngestBatchResponse
 } from '@phinehas/core';
-import { extractEdgeClientIp, isIpAllowed, type EdgeRequestLike } from './ip.ts';
+import { extractEdgeClientIp, type EdgeRequestLike } from './ip.ts';
 
 export interface PhinehasEdgeResult {
   isBlocked: boolean;
@@ -24,7 +22,10 @@ export interface PhinehasEdgeResult {
 
 export interface PhinehasEdgeGuard {
   check(req: EdgeRequestLike): Promise<PhinehasEdgeResult>;
-  close?(): void;
+  verify(projectIdOverride?: string): Promise<VerifyKeyResponse>;
+  sync(): Promise<SdkSyncResponse | null>;
+  flush(): Promise<IngestBatchResponse | null>;
+  close(): Promise<void>;
 }
 
 function createForbiddenResponse(): Response {
@@ -33,7 +34,7 @@ function createForbiddenResponse(): Response {
     statusText: 'Forbidden',
     headers: {
       'Content-Length': '0',
-      'Connection': 'close',
+      Connection: 'close',
       'X-Phinehas-Verdict': 'blocked'
     }
   });
@@ -79,26 +80,12 @@ function extractHeadersRecord(req: EdgeRequestLike): Record<string, string> {
  * Creates a Phinehas Edge Guard for Next.js Middleware.
  */
 export function createPhinehasEdgeGuard(options?: PhinehasOptions): PhinehasEdgeGuard {
-  const evaluator = new ThreatEvaluator(options?.honeypots);
-  const logger = new PhinehasLogger(options?.logging);
-  const allowList = options?.allowList ?? ['127.0.0.1', '::1'];
-  const banTtl = options?.storage?.ttl !== undefined ? options.storage.ttl : 3600;
-
-  // Initialize storage layer
-  let store: BanStore;
-  const storeDriverName = options?.storage?.driver ?? 'memory';
-
-  if (options?.storage?.driver === 'redis' && options.storage.client) {
-    store = new RedisStore({
-      client: options.storage.client,
-      keyPrefix: options.storage.keyPrefix,
-      defaultTtlSeconds: banTtl
-    });
-  } else {
-    store = new MemoryStore({
-      defaultTtlSeconds: banTtl
-    });
-  }
+  const engine = new PhinehasDefenseEngine({
+    options,
+    defaultAction: 'reject',
+    defaultAllowList: ['127.0.0.1', '::1'],
+    sdkIdentifier: '@phinehas/next@1.0.0'
+  });
 
   return {
     async check(req: EdgeRequestLike): Promise<PhinehasEdgeResult> {
@@ -106,84 +93,29 @@ export function createPhinehasEdgeGuard(options?: PhinehasOptions): PhinehasEdge
 
       try {
         const clientIp = extractEdgeClientIp(req, options?.proxy);
-
-        // 1. Allowlist check
-        if (isIpAllowed(clientIp, allowList)) {
-          return {
-            isBlocked: false,
-            normalizedPath: rawPath
-          };
-        }
-
         const headers = extractHeadersRecord(req);
+        const decision = await engine.evaluateRequest({
+          ip: clientIp,
+          path: rawPath,
+          method: 'GET',
+          headers
+        });
 
-        // 2. Check if IP is already banned
-        const isBanned = await store.isBanned(clientIp);
-        if (isBanned) {
-          const strike: StrikeEvent = {
-            ip: clientIp,
-            path: rawPath,
-            method: 'GET',
-            headers,
-            ruleMatched: 'explicit_trap',
-            timestamp: new Date().toISOString()
-          };
-
-          logger.logStrike({
-            strike,
-            actionTaken: 'reject',
-            banStoreName: storeDriverName,
-            banTtlSeconds: banTtl,
-            userAgent: headers['user-agent'],
-            host: headers.host
-          });
-
+        if (decision.isBlocked) {
           return {
             isBlocked: true,
-            ruleMatched: 'explicit_trap',
-            normalizedPath: rawPath,
-            response: createForbiddenResponse()
-          };
-        }
-
-        // 3. Evaluate Request Path
-        const result = evaluator.evaluate(rawPath);
-
-        if (result.isBlocked && result.ruleMatched) {
-          await store.ban(clientIp, banTtl);
-
-          const strike: StrikeEvent = {
-            ip: clientIp,
-            path: rawPath,
-            method: 'GET',
-            headers,
-            ruleMatched: result.ruleMatched,
-            timestamp: new Date().toISOString()
-          };
-
-          logger.logStrike({
-            strike,
-            actionTaken: 'reject',
-            banStoreName: storeDriverName,
-            banTtlSeconds: banTtl,
-            userAgent: headers['user-agent'],
-            host: headers.host
-          });
-
-          return {
-            isBlocked: true,
-            ruleMatched: result.ruleMatched,
-            normalizedPath: result.normalizedPath,
+            ruleMatched: decision.ruleMatched,
+            normalizedPath: decision.normalizedPath,
             response: createForbiddenResponse()
           };
         }
 
         return {
           isBlocked: false,
-          normalizedPath: result.normalizedPath
+          normalizedPath: decision.normalizedPath
         };
       } catch {
-        // 4. Graceful Fail-Open
+        // Graceful Fail-Open
         return {
           isBlocked: false,
           normalizedPath: rawPath
@@ -191,10 +123,20 @@ export function createPhinehasEdgeGuard(options?: PhinehasOptions): PhinehasEdge
       }
     },
 
+    verify(projectIdOverride?: string) {
+      return engine.verify(projectIdOverride);
+    },
+
+    sync() {
+      return engine.sync();
+    },
+
+    flush() {
+      return engine.flush();
+    },
+
     close() {
-      if (typeof store.close === 'function') {
-        store.close();
-      }
+      return engine.close();
     }
   };
 }

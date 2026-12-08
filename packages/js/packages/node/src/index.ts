@@ -10,11 +10,18 @@ export { executeAction, type ActionContext } from './actions.ts';
 // Re-export core contracts
 export type {
   PhinehasOptions,
+  ConsoleOptions,
+  VerifyKeyResponse,
+  SyncedProjectSettings,
+  SdkSyncResponse,
+  IngestBatchResponse,
   StrikeEvent,
   BanAction,
   BanStore,
   StorageOptions,
   HoneypotsOptions,
   ProxyOptions,
-  LoggingOptions
+  LoggingOptions,
+  RuleMatched,
+  VerdictSource
 } from '@phinehas/core';

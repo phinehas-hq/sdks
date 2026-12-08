@@ -149,3 +149,64 @@ test('Next.js Edge Guard: Fail-Open Resilience', async () => {
 
   guard.close?.();
 });
+
+test('Next.js Edge Guard: Console Sync, Whitelist Precedence & Global Feed', async () => {
+  let flushed = 0;
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/v1/sdk/sync')) {
+      return new Response(
+        JSON.stringify({
+          etag: '"next-1"',
+          config_version: 2,
+          settings: {
+            whitelist: ['192.168.10.0/24'],
+            custom_traps: ['/edge-trap'],
+            exclude_default_traps: false,
+            default_action: 'reject',
+            ban_duration_seconds: 900,
+            global_feed_enabled: true
+          },
+          global_ips: ['45.155.205.80'],
+          global_feed_paused: false,
+          sync_interval_seconds: 60
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/v1/ingest/strikes')) {
+      const payload = JSON.parse(String(init?.body));
+      flushed += payload.events.length;
+      return new Response(
+        JSON.stringify({ accepted: payload.events.length, deduplicated: 0, quota_remaining: 500 }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const guard = createPhinehasEdgeGuard({
+    allowList: [],
+    logging: { enabled: false },
+    console: {
+      apiKey: 'phn_live_next',
+      endpoint: 'https://ingest.test.local',
+      fetchImpl: mockFetch,
+      syncIntervalMs: 60_000,
+      flushIntervalMs: 60_000
+    }
+  });
+
+  await guard.sync();
+
+  const ok = await guard.check(createMockNextRequest('/edge-trap', {}, '192.168.10.5'));
+  assert.strictEqual(ok.isBlocked, false);
+
+  const blocked = await guard.check(createMockNextRequest('/pricing', {}, '45.155.205.80'));
+  assert.strictEqual(blocked.isBlocked, true);
+  assert.strictEqual(blocked.ruleMatched, 'global_feed');
+  assert.strictEqual(blocked.response?.status, 403);
+
+  await guard.close();
+  assert.strictEqual(flushed, 1);
+});

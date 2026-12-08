@@ -15,7 +15,7 @@ final class ThreatEvaluator
         $defaultTraps = $excludeDefaults ? [] : Traps::DEFAULT_EXPLICIT_TRAPS;
         $this->explicitTraps = array_flip($defaultTraps);
 
-        $normalizedCustom = array_map(fn($p) => Normalizer::normalize($p), $customTraps);
+        $normalizedCustom = array_map(fn($p) => Normalizer::normalize((string) $p), $customTraps);
         $this->customTraps = array_flip($normalizedCustom);
 
         $this->prefixTraps = array_filter(
@@ -24,8 +24,11 @@ final class ThreatEvaluator
         );
     }
 
-    public function evaluate(string $rawPath): array
-    {
+    public function evaluate(
+        string $rawPath,
+        array $extraCustomTraps = [],
+        ?bool $excludeDefaultsOverride = null
+    ): array {
         $normalized = Normalizer::normalize($rawPath);
 
         // 1. Check RFC 8615 Wildcard Rule
@@ -38,7 +41,7 @@ final class ThreatEvaluator
             ];
         }
 
-        // 2. Check Custom Honeypots
+        // 2. Check Custom Honeypots (local + synced)
         foreach (array_keys($this->customTraps) as $custom) {
             if ($normalized === $custom || str_starts_with($normalized, $custom . '/')) {
                 return [
@@ -48,6 +51,24 @@ final class ThreatEvaluator
                     'reason' => 'Matched custom honeypot trap: ' . $custom,
                 ];
             }
+        }
+        foreach ($extraCustomTraps as $rawCustom) {
+            $custom = Normalizer::normalize((string) $rawCustom);
+            if ($normalized === $custom || str_starts_with($normalized, $custom . '/')) {
+                return [
+                    'is_blocked' => true,
+                    'normalized_path' => $normalized,
+                    'rule_matched' => 'custom_trap',
+                    'reason' => 'Matched remote custom honeypot trap: ' . $custom,
+                ];
+            }
+        }
+
+        if ($excludeDefaultsOverride === true) {
+            return [
+                'is_blocked' => false,
+                'normalized_path' => $normalized,
+            ];
         }
 
         // 3. Check Explicit Non-Dot Traps (Exact match)

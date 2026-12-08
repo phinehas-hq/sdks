@@ -199,6 +199,28 @@ describe('AppController (e2e with Phinehas)', () => {
 
 ---
 
+## 4.5 Optional Phinehas Console Integration
+
+Include `console` inside `PhinehasModule.forRoot()` or `forRootAsync()` to enable async strike batching and remote whitelist/Global Feed synchronization. `PhinehasMiddleware` implements `OnModuleDestroy` (`onModuleDestroy()`) to flush pending strike telemetry automatically on NestJS shutdown, and exposes `verify()`, `sync()`, `flush()`, and `close()`:
+
+```typescript
+PhinehasModule.forRootAsync({
+  imports: [ConfigModule],
+  inject: [ConfigService],
+  useFactory: (config: ConfigService) => ({
+    action: 'terminate',
+    console: {
+      apiKey: config.get<string>('PHINEHAS_API_KEY'),
+      projectId: config.get<string>('PHINEHAS_PROJECT_ID'),
+      service: 'nestjs-api',
+      verifyOnStart: true,
+    },
+  }),
+});
+```
+
+---
+
 ## 5. Navigation
 
 * [Root SDK Documentation](../../../../README.md)

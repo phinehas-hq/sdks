@@ -4,7 +4,12 @@
  */
 
 import { phinehas, type PhinehasMiddleware as NodeMiddleware } from '@phinehas/node';
-import type { PhinehasOptions } from '@phinehas/core';
+import type {
+  IngestBatchResponse,
+  PhinehasOptions,
+  SdkSyncResponse,
+  VerifyKeyResponse
+} from '@phinehas/core';
 
 export interface NestMiddlewareLike {
   use(req: any, res: any, next: (error?: any) => void): any;
@@ -21,6 +26,26 @@ export class PhinehasMiddleware implements NestMiddlewareLike {
 
   public use(req: any, res: any, next: (error?: any) => void): Promise<void> {
     return this.handler(req, res, next);
+  }
+
+  public verify(projectIdOverride?: string): Promise<VerifyKeyResponse> {
+    return this.handler.verify(projectIdOverride);
+  }
+
+  public sync(): Promise<SdkSyncResponse | null> {
+    return this.handler.sync();
+  }
+
+  public flush(): Promise<IngestBatchResponse | null> {
+    return this.handler.flush();
+  }
+
+  public close(): Promise<void> {
+    return this.handler.close();
+  }
+
+  public onModuleDestroy(): Promise<void> {
+    return this.handler.close();
   }
 
   /**

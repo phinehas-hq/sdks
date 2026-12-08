@@ -4,19 +4,9 @@
  */
 
 import type { IncomingMessage } from 'node:http';
-import type { ProxyOptions } from '@phinehas/core';
+import { normalizeIp, isIpAllowed, type ProxyOptions } from '@phinehas/core';
 
-/**
- * Normalizes IPv6-mapped IPv4 addresses (e.g. ::ffff:127.0.0.1 -> 127.0.0.1).
- */
-export function normalizeIp(ip: string): string {
-  if (!ip) return '127.0.0.1';
-  let cleaned = ip.trim();
-  if (cleaned.startsWith('::ffff:')) {
-    cleaned = cleaned.substring(7);
-  }
-  return cleaned;
-}
+export { normalizeIp, isIpAllowed };
 
 /**
  * Extracts the real client IP address from the request based on proxy configurations.
@@ -54,28 +44,4 @@ export function extractClientIp(req: IncomingMessage, proxyOpts?: ProxyOptions):
   }
 
   return socketIp;
-}
-
-/**
- * Checks whether an IP address is included in the exempt allowList.
- */
-export function isIpAllowed(ip: string, allowList: readonly string[]): boolean {
-  const normalized = normalizeIp(ip);
-
-  for (const allowed of allowList) {
-    const normalizedAllowed = normalizeIp(allowed);
-    if (normalized === normalizedAllowed) {
-      return true;
-    }
-
-    // Handle simple localhost aliases
-    if (
-      (normalized === '127.0.0.1' || normalized === '::1') &&
-      (normalizedAllowed === '127.0.0.1' || normalizedAllowed === '::1' || normalizedAllowed === 'localhost')
-    ) {
-      return true;
-    }
-  }
-
-  return false;
 }

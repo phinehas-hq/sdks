@@ -3,7 +3,9 @@
  * Compatible with Vercel Edge, Cloudflare Workers, and Node.js Next.js Middleware.
  */
 
-import type { ProxyOptions } from '@phinehas/core';
+import { normalizeIp, isIpAllowed, type ProxyOptions } from '@phinehas/core';
+
+export { normalizeIp, isIpAllowed };
 
 export interface EdgeRequestLike {
   ip?: string;
@@ -12,18 +14,6 @@ export interface EdgeRequestLike {
     pathname: string;
   };
   headers: Headers | Record<string, string | string[] | undefined>;
-}
-
-/**
- * Normalizes IPv6-mapped IPv4 addresses (::ffff:127.0.0.1 -> 127.0.0.1).
- */
-export function normalizeIp(ip: string): string {
-  if (!ip) return '127.0.0.1';
-  let cleaned = ip.trim();
-  if (cleaned.startsWith('::ffff:')) {
-    cleaned = cleaned.substring(7);
-  }
-  return cleaned;
 }
 
 function getHeaderValue(headers: EdgeRequestLike['headers'], name: string): string | null {
@@ -86,27 +76,4 @@ export function extractEdgeClientIp(req: EdgeRequestLike, proxyOpts?: ProxyOptio
   }
 
   return '127.0.0.1';
-}
-
-/**
- * Checks whether an IP address is included in the exempt allowList.
- */
-export function isIpAllowed(ip: string, allowList: readonly string[]): boolean {
-  const normalized = normalizeIp(ip);
-
-  for (const allowed of allowList) {
-    const normalizedAllowed = normalizeIp(allowed);
-    if (normalized === normalizedAllowed) {
-      return true;
-    }
-
-    if (
-      (normalized === '127.0.0.1' || normalized === '::1') &&
-      (normalizedAllowed === '127.0.0.1' || normalizedAllowed === '::1' || normalizedAllowed === 'localhost')
-    ) {
-      return true;
-    }
-  }
-
-  return false;
 }

@@ -29,6 +29,7 @@ spl_autoload_register(function ($class) {
 });
 
 use Phinehas\Tests\ComplianceTest;
+use Phinehas\Tests\ConsoleTest;
 use Phinehas\Tests\MemoryStoreTest;
 use Phinehas\Tests\LaravelMiddlewareTest;
 
@@ -36,6 +37,9 @@ $tests = [
     [new ComplianceTest(), 'testNormalizationCompliance', 'Anti-Bypass Path Normalization Compliance'],
     [new ComplianceTest(), 'testRFC8615Compliance', 'RFC 8615 Wildcard Rule Compliance'],
     [new ComplianceTest(), 'testExplicitTrapsCompliance', 'Explicit Traps Registry Compliance'],
+    [new ConsoleTest(), 'testCIDRAndExactIPMatching', 'CIDR & Exact IP AllowList Matching'],
+    [new ConsoleTest(), 'testConsoleClientVerifySyncBatchAndFailOpen', 'ConsoleClient: Verify, Sync ETag/304, Batching & Fail-Open'],
+    [new ConsoleTest(), 'testDefenseEngineAndWrappersConsolePrecedence', 'DefenseEngine & Laravel/Symfony: Console Precedence & Sync'],
     [new MemoryStoreTest(), 'testLRUEvictionAndCapacity', 'MemoryStore: LRU Eviction & Capacity Cap'],
     [new MemoryStoreTest(), 'testTTLExpiration', 'MemoryStore: TTL Expiration'],
     [new LaravelMiddlewareTest(), 'testCleanRoutePassThrough', 'Laravel Middleware: Clean Route Pass-Through'],

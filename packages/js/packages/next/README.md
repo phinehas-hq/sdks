@@ -161,6 +161,26 @@ describe('Phinehas Next.js Edge Guard', () => {
 
 ---
 
+## 5.5 Optional Console Integration & Graceful Shutdown
+
+Pass `console` to `createPhinehasEdgeGuard()` to enable out-of-band strike reporting and ETag rule/feed synchronization (always fail-open in Edge isolates). The guard exposes `verify()`, `sync()`, `flush()`, and `close()`:
+
+```typescript
+const phinehasGuard = createPhinehasEdgeGuard({
+  console: {
+    apiKey: process.env.PHINEHAS_API_KEY,
+    projectId: 'prj_01JXYZ...',
+    service: 'nextjs-web',
+    syncGlobalFeed: true,
+    syncSettings: true,
+  },
+});
+
+await phinehasGuard.sync();
+```
+
+---
+
 ## 6. Navigation
 
 * [Root SDK Documentation](../../../../README.md)

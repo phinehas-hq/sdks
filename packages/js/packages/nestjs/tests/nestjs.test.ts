@@ -118,3 +118,44 @@ test('NestJS Module: Dynamic forRootAsync registration', async () => {
   assert.strictEqual(resolvedOptions.action, 'terminate');
   assert.strictEqual(resolvedOptions.storage.ttl, 7200);
 });
+
+test('NestJS Middleware: Console configuration & lifecycle hooks', async () => {
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    if (url.endsWith('/v1/ingest/verify')) {
+      return new Response(
+        JSON.stringify({
+          valid: true,
+          project_id: 'prj_nest',
+          workspace_id: 'ws_1',
+          environment: 'production',
+          plan: 'pro',
+          retention_days: 30,
+          monthly_limit: 1_000_000,
+          monthly_used: 0,
+          config_version: 1,
+          server_time: '2026-12-08T19:00:00Z'
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(null, { status: 304 });
+  }) as typeof fetch;
+
+  const middleware = new PhinehasMiddleware({
+    action: 'reject',
+    allowList: [],
+    logging: { enabled: false },
+    console: {
+      apiKey: 'phn_live_nest',
+      endpoint: 'https://ingest.test.local',
+      fetchImpl: mockFetch,
+      syncIntervalMs: 60_000,
+      flushIntervalMs: 60_000
+    }
+  });
+
+  const verified = await middleware.verify();
+  assert.strictEqual(verified.project_id, 'prj_nest');
+  await middleware.onModuleDestroy();
+});

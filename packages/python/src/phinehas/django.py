@@ -3,23 +3,19 @@ Phinehas Django Middleware
 Specification: Section 5.4 & Django Integration
 """
 
-from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
-from .evaluator import ThreatEvaluator
-from .fastapi import is_ip_allowed, normalize_ip
-from .logger import PhinehasLogger
-from .store import BanStore, MemoryStore
-from .types import BanAction, LogFormat, StrikeCallback, StrikeEvent
+from typing import Any, Callable, Dict, Optional
 
-# Gracefully import Django HttpResponse or provide lightweight fallback
+from .defense import PhinehasDefenseEngine
+from .ip import normalize_ip
+
 try:
-    from django.http import HttpResponseForbidden, HttpResponse
+    from django.http import HttpResponse, HttpResponseForbidden
     DJANGO_AVAILABLE = True
 except ImportError:
     DJANGO_AVAILABLE = False
 
     class HttpResponse:
-        def __init__(self, content: bytes = b"", status: int = 200, **kwargs):
+        def __init__(self, content: bytes = b"", status: int = 200, **kwargs: Any):
             self.content = content
             self.status_code = status
             self.headers: Dict[str, str] = kwargs.get("headers", {})
@@ -31,13 +27,14 @@ except ImportError:
             return self.headers.get(key, "")
 
     class HttpResponseForbidden(HttpResponse):
-        def __init__(self, content: bytes = b"", **kwargs):
+        def __init__(self, content: bytes = b"", **kwargs: Any):
             super().__init__(content, status=403, **kwargs)
 
 
 def get_django_settings() -> Dict[str, Any]:
     try:
         from django.conf import settings
+
         return getattr(settings, "PHINEHAS", {})
     except Exception:
         return {}
@@ -96,21 +93,12 @@ class PhinehasMiddleware:
         self.get_response = get_response
         django_opts = get_django_settings()
 
-        # Merge Django settings with optional kwargs overrides
-        self.action: BanAction = kwargs.get(
-            "action", django_opts.get("ACTION", "terminate")
-        )
-        self.ttl: Optional[int] = kwargs.get(
-            "ttl", django_opts.get("TTL", 3600)
-        )
-        self.allow_list: List[str] = kwargs.get(
-            "allow_list", django_opts.get("ALLOW_LIST", ["127.0.0.1", "::1"])
-        )
+        raw_action = kwargs.get("action", django_opts.get("ACTION"))
+        raw_ttl = kwargs.get("ttl", django_opts.get("TTL", 3600))
+        allow_list = kwargs.get("allow_list", django_opts.get("ALLOW_LIST"))
 
         proxy_opts = django_opts.get("PROXY", {})
-        self.proxy_trust: bool = kwargs.get(
-            "proxy_trust", proxy_opts.get("TRUST", False)
-        )
+        self.proxy_trust: bool = kwargs.get("proxy_trust", proxy_opts.get("TRUST", False))
         self.proxy_header: Optional[str] = kwargs.get(
             "proxy_header", proxy_opts.get("HEADER", None)
         )
@@ -118,41 +106,34 @@ class PhinehasMiddleware:
             "proxy_depth", proxy_opts.get("DEPTH", None)
         )
 
-        custom_traps = kwargs.get(
-            "custom_traps", django_opts.get("CUSTOM_TRAPS", None)
-        )
-        exclude_defaults = kwargs.get(
-            "exclude_defaults", django_opts.get("EXCLUDE_DEFAULTS", False)
-        )
-
-        self.evaluator = ThreatEvaluator(
-            custom_traps=custom_traps,
-            exclude_defaults=exclude_defaults,
-        )
-
+        custom_traps = kwargs.get("custom_traps", django_opts.get("CUSTOM_TRAPS", None))
+        raw_exclude = kwargs.get("exclude_defaults", django_opts.get("EXCLUDE_DEFAULTS"))
         logging_opts = django_opts.get("LOGGING", {})
-        self.logger = PhinehasLogger(
-            enabled=kwargs.get("logging_enabled", logging_opts.get("ENABLED", True)),
-            log_format=kwargs.get("logging_format", logging_opts.get("FORMAT", "structured")),
-            on_strike=kwargs.get("on_strike", logging_opts.get("ON_STRIKE", None)),
+        console_cfg = kwargs.get(
+            "console", django_opts.get("CONSOLE", django_opts.get("console"))
         )
 
-        storage = kwargs.get("storage")
-        if storage is not None:
-            self.store: BanStore = storage
-            self.store_name = storage.__class__.__name__.lower()
-        else:
-            self.store = MemoryStore(default_ttl_seconds=self.ttl)
-            self.store_name = "memory"
-
-    def _is_banned(self, ip: str) -> bool:
-        if isinstance(self.store, MemoryStore):
-            return self.store.is_banned_sync(ip)
-        return False
-
-    def _ban(self, ip: str, ttl: Optional[int]) -> None:
-        if isinstance(self.store, MemoryStore):
-            self.store.ban_sync(ip, ttl)
+        self.engine = PhinehasDefenseEngine(
+            storage=kwargs.get("storage"),
+            ttl=raw_ttl,
+            action=raw_action if raw_action is not None else "terminate",
+            custom_traps=custom_traps,
+            exclude_defaults=bool(raw_exclude) if raw_exclude is not None else False,
+            allow_list=allow_list,
+            logging_enabled=kwargs.get("logging_enabled", logging_opts.get("ENABLED", True)),
+            logging_format=kwargs.get(
+                "logging_format", logging_opts.get("FORMAT", "structured")
+            ),
+            on_strike=kwargs.get("on_strike", logging_opts.get("ON_STRIKE", None)),
+            console=console_cfg,
+            sdk_identifier="phinehas-django@1.0.0",
+            explicit_action=raw_action is not None,
+            explicit_ttl="ttl" in kwargs or "TTL" in django_opts,
+            explicit_exclude_defaults=raw_exclude is not None,
+        )
+        self.store = self.engine.store
+        self.evaluator = self.engine.evaluator
+        self.logger = self.engine.logger
 
     def __call__(self, request: Any) -> Any:
         try:
@@ -162,11 +143,6 @@ class PhinehasMiddleware:
                 proxy_header=self.proxy_header,
                 proxy_depth=self.proxy_depth,
             )
-
-            # 1. Allowlist exemption
-            if is_ip_allowed(client_ip, self.allow_list):
-                return self.get_response(request)
-
             raw_path = getattr(request, "path_info", getattr(request, "path", "/"))
             method = getattr(request, "method", "GET")
             headers = {
@@ -175,51 +151,16 @@ class PhinehasMiddleware:
                 if k.startswith("HTTP_")
             }
 
-            # 2. Check if IP is already banned
-            if self._is_banned(client_ip):
-                strike: StrikeEvent = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": method,
-                    "headers": headers,
-                    "ruleMatched": "explicit_trap",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
-                return self._create_blocked_response()
-
-            # 3. Evaluate Request Path
-            result = self.evaluator.evaluate(raw_path)
-            if result.is_blocked and result.rule_matched:
-                self._ban(client_ip, self.ttl)
-
-                strike = {
-                    "ip": client_ip,
-                    "path": raw_path,
-                    "method": method,
-                    "headers": headers,
-                    "ruleMatched": result.rule_matched,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-                self.logger.log_strike(
-                    strike=strike,
-                    action_taken=self.action,
-                    ban_store_name=self.store_name,
-                    ban_ttl_seconds=self.ttl,
-                    user_agent=headers.get("user-agent"),
-                    host=headers.get("host"),
-                )
+            decision = self.engine.evaluate_sync(
+                ip=client_ip,
+                path=raw_path,
+                method=method,
+                headers=headers,
+            )
+            if decision.is_blocked:
                 return self._create_blocked_response()
 
             return self.get_response(request)
-
         except Exception:
             # Graceful Fail-Open
             return self.get_response(request)
@@ -230,3 +171,15 @@ class PhinehasMiddleware:
         response["Connection"] = "close"
         response["X-Phinehas-Verdict"] = "blocked"
         return response
+
+    def verify(self, project_id_override: Optional[str] = None) -> Dict[str, Any]:
+        return self.engine.verify(project_id_override)
+
+    def sync(self) -> Optional[Dict[str, Any]]:
+        return self.engine.sync()
+
+    def flush(self) -> Optional[Dict[str, Any]]:
+        return self.engine.flush()
+
+    def close(self) -> None:
+        self.engine.close()
