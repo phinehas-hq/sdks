@@ -210,3 +210,20 @@ test('Next.js Edge Guard: Console Sync, Whitelist Precedence & Global Feed', asy
   await guard.close();
   assert.strictEqual(flushed, 1);
 });
+
+test('Next.js Edge Guard: Localhost is NOT whitelisted by default', async () => {
+  const guard = createPhinehasEdgeGuard({
+    logging: { enabled: false }
+  });
+
+  for (const ip of ['127.0.0.1', '::1']) {
+    const attack = await guard.check(createMockNextRequest('/.env', {}, ip));
+    assert.strictEqual(attack.isBlocked, true, `Expected ${ip} to be blocked without explicit allowList`);
+    assert.strictEqual(attack.response?.status, 403);
+
+    const followUp = await guard.check(createMockNextRequest('/dashboard', {}, ip));
+    assert.strictEqual(followUp.isBlocked, true, `Expected banned ${ip} to stay blocked`);
+  }
+
+  await guard.close();
+});

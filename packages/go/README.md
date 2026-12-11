@@ -73,7 +73,7 @@ func main() {
 			Depth:  1,
 		},
 
-		// [OPTIONAL - DEFAULT: []string{"127.0.0.1", "::1"}]
+		// [OPTIONAL - DEFAULT: []string{}]
 		// Whitelisted IP addresses exempt from bans and threat evaluation
 		AllowList: []string{"127.0.0.1", "::1", "10.0.0.1"},
 

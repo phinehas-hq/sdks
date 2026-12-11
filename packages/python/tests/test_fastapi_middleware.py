@@ -133,6 +133,30 @@ class TestFastAPIMiddleware(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(messages2), 2)
         self.assertEqual(messages2[0]["status"], 200)
 
+    async def test_no_default_localhost_whitelist(self):
+        mw = PhinehasMiddleware(
+            dummy_app,
+            action="reject",
+            logging_enabled=False,
+        )
+
+        for ip in ("127.0.0.1", "::1"):
+            messages = await send_asgi_request(mw, "/.env", client=(ip, 54321))
+            self.assertEqual(len(messages), 2)
+            self.assertEqual(
+                messages[0]["status"],
+                403,
+                f"Expected {ip} without explicit allow_list to be blocked",
+            )
+
+            follow_up = await send_asgi_request(mw, "/api/v1/health", client=(ip, 54321))
+            self.assertEqual(len(follow_up), 2)
+            self.assertEqual(
+                follow_up[0]["status"],
+                403,
+                f"Expected banned {ip} to remain blocked on subsequent clean request",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

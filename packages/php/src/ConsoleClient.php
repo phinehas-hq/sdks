@@ -30,6 +30,8 @@ final class ConsoleClient
     private mixed $transport;
 
     private array $queue = [];
+    /** @var array<string, array<string, mixed>> */
+    private array $repeatBuffer = [];
 
     public bool $hasSynced = false;
     public ?string $etag = null;
@@ -268,12 +270,14 @@ final class ConsoleClient
         $this->globalFeedPaused = (bool) ($payload['global_feed_paused'] ?? false);
     }
 
-    public function enqueueStrike(
+    private function buildEvent(
         StrikeEvent $strike,
         string $actionTaken,
         string $banStoreName,
         ?int $banTtlSeconds,
-    ): void {
+        string $eventName,
+        ?int $repeatCount = null,
+    ): array {
         $bytes = random_bytes(16);
         $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
         $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
@@ -304,38 +308,92 @@ final class ConsoleClient
         if ($banTtlSeconds !== null && $banTtlSeconds > 0) {
             $verdict['ban_ttl_seconds'] = $banTtlSeconds;
         }
+        if ($repeatCount !== null) {
+            $verdict['repeat_count'] = $repeatCount;
+        }
 
-        $event = [
+        return [
             'event_id' => $eventId,
             'timestamp' => $strike->timestamp,
-            'event' => 'PHINEHAS_SPEAR_STRIKE',
+            'event' => $eventName,
             'actor' => $actor,
             'target' => $target,
             'verdict' => $verdict,
         ];
+    }
+
+    public function enqueueStrike(
+        StrikeEvent $strike,
+        string $actionTaken,
+        string $banStoreName,
+        ?int $banTtlSeconds,
+    ): void {
+        $event = $this->buildEvent($strike, $actionTaken, $banStoreName, $banTtlSeconds, 'PHINEHAS_SPEAR_STRIKE');
 
         if (count($this->queue) >= $this->maxQueueSize) {
             array_shift($this->queue);
         }
         $this->queue[] = $event;
 
-        if (count($this->queue) >= $this->batchSize) {
+        if ((count($this->queue) + count($this->repeatBuffer)) >= $this->batchSize) {
             $this->flush();
         }
     }
 
+    public function enqueueRepeatBlock(
+        StrikeEvent $strike,
+        string $actionTaken,
+        string $banStoreName,
+        ?int $banTtlSeconds,
+    ): void {
+        $normPath = $strike->normalizedPath ?? $strike->path;
+        $key = $strike->ip . '|' . $normPath . '|' . $actionTaken;
+
+        if (isset($this->repeatBuffer[$key])) {
+            $currentCount = (int) ($this->repeatBuffer[$key]['verdict']['repeat_count'] ?? 1);
+            $this->repeatBuffer[$key]['verdict']['repeat_count'] = $currentCount + 1;
+            $this->repeatBuffer[$key]['timestamp'] = $strike->timestamp;
+            return;
+        }
+
+        if (count($this->repeatBuffer) >= $this->maxQueueSize) {
+            $oldestKey = array_key_first($this->repeatBuffer);
+            if ($oldestKey !== null) {
+                unset($this->repeatBuffer[$oldestKey]);
+            }
+        }
+
+        $this->repeatBuffer[$key] = $this->buildEvent(
+            $strike,
+            $actionTaken,
+            $banStoreName,
+            $banTtlSeconds,
+            'PHINEHAS_REPEAT_BLOCK',
+            1,
+        );
+    }
+
     public function queuedCount(): int
     {
-        return count($this->queue);
+        return count($this->queue) + count($this->repeatBuffer);
     }
 
     public function flush(): ?array
     {
-        if ($this->queue === []) {
+        if ($this->queue === [] && $this->repeatBuffer === []) {
             return null;
         }
 
         $batch = array_splice($this->queue, 0, $this->batchSize);
+        if (count($batch) < $this->batchSize && $this->repeatBuffer !== []) {
+            foreach ($this->repeatBuffer as $key => $repEvent) {
+                $batch[] = $repEvent;
+                unset($this->repeatBuffer[$key]);
+                if (count($batch) >= $this->batchSize) {
+                    break;
+                }
+            }
+        }
         try {
             $body = json_encode([
                 'service' => $this->service,

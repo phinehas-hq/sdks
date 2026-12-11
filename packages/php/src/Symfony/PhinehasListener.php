@@ -15,7 +15,7 @@ final class PhinehasListener
 
     public function __construct(
         ?BanStoreInterface $store = null,
-        array $allowList = ['127.0.0.1', '::1'],
+        array $allowList = [],
         int $ttl = 86400,
         array $customTraps = [],
         ConsoleConfig|array|null $console = null,

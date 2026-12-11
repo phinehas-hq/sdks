@@ -290,3 +290,30 @@ test('Node Middleware: Console Verify, Sync, Whitelist Precedence & Strike Flush
   await middleware.close();
   assert.strictEqual(flushedCount, 1);
 });
+
+test('Node Middleware: Localhost is NOT whitelisted by default', async () => {
+  const middleware = phinehas({
+    action: 'reject',
+    logging: { enabled: false }
+  });
+
+  for (const ip of ['127.0.0.1', '::1']) {
+    const { req, res } = createMockContext('/.env', {}, ip);
+    let nextCalled = false;
+    await middleware(req, res as any, () => {
+      nextCalled = true;
+    });
+    assert.strictEqual(nextCalled, false, `Expected ${ip} to be blocked without explicit allowList`);
+    assert.strictEqual(res.statusCode, 403);
+
+    const { req: followReq, res: followRes } = createMockContext('/api/v1/health', {}, ip);
+    let followNext = false;
+    await middleware(followReq, followRes as any, () => {
+      followNext = true;
+    });
+    assert.strictEqual(followNext, false, `Expected banned ${ip} to remain blocked`);
+    assert.strictEqual(followRes.statusCode, 403);
+  }
+
+  await middleware.close();
+});

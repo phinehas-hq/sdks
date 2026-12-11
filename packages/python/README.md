@@ -80,8 +80,8 @@ app.add_middleware(
     # Hop depth in X-Forwarded-For
     proxy_depth=1,
 
-    # [OPTIONAL - DEFAULT: ["127.0.0.1", "::1"]]
-    # Whitelisted IPs exempt from all evaluation
+    # [OPTIONAL - DEFAULT: []]
+    # Whitelisted IPs explicitly exempt from all evaluation
     allow_list=["127.0.0.1", "::1", "10.0.0.1"],
 
     # [OPTIONAL - DEFAULT: None]
@@ -158,7 +158,7 @@ PHINEHAS = {
         "DEPTH": 1,
     },
 
-    # [OPTIONAL - DEFAULT: ['127.0.0.1', '::1']]
+    # [OPTIONAL - DEFAULT: []]
     "ALLOW_LIST": ["127.0.0.1", "::1"],
 
     # [OPTIONAL - DEFAULT: []]

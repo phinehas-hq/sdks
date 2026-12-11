@@ -44,8 +44,8 @@ const phinehasGuard = createPhinehasEdgeGuard({
     ttl: 86400, // 24-hour ban duration for attacking IPs
   },
 
-  // [PRODUCTION RECOMMENDED - DEFAULT: ['127.0.0.1', '::1']]
-  // Whitelist internal services, staging IPs, or health monitors
+  // [OPTIONAL - DEFAULT: []]
+  // Whitelist internal services, staging IPs, or health monitors explicitly
   allowList: [
     '127.0.0.1',
     '::1',

@@ -95,4 +95,25 @@ final class LaravelMiddlewareTest
             throw new \RuntimeException('Subsequent request from banned IP must not reach next handler');
         }
     }
+
+    public function testNoDefaultLocalhostWhitelist(): void
+    {
+        foreach (['127.0.0.1', '::1'] as $ip) {
+            $store = new MemoryStore();
+            $middleware = new PhinehasMiddleware($store);
+
+            $attackReq = new MockLaravelRequest('/.env', $ip);
+            $nextCalled = false;
+            $middleware->handle($attackReq, function () use (&$nextCalled) {
+                $nextCalled = true;
+            });
+
+            if ($nextCalled) {
+                throw new \RuntimeException("Expected {$ip} without explicit allow_list to be blocked");
+            }
+            if (!$store->isBanned($ip)) {
+                throw new \RuntimeException("Expected {$ip} to be banned when allow_list is omitted");
+            }
+        }
+    }
 }

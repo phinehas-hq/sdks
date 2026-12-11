@@ -407,3 +407,69 @@ async def test_fastapi_middleware_console_integration() -> None:
     assert sent[0]["status"] == 403
     await mw.close()
     assert flushed == 1
+
+
+def test_repeat_block_aggregation_per_ip_and_path():
+    batches: List[Dict[str, Any]] = []
+
+    def mock_transport(method, url, headers, body):
+        if url.endswith("/v1/sdk/sync"):
+            return (
+                200,
+                {},
+                json.dumps(
+                    {
+                        "etag": '"v1"',
+                        "config_version": 1,
+                        "settings": {
+                            "whitelist": [],
+                            "custom_traps": [],
+                            "exclude_default_traps": False,
+                            "default_action": "terminate",
+                            "ban_duration_seconds": 3600,
+                            "global_feed_enabled": False,
+                        },
+                        "global_ips": [],
+                        "global_feed_paused": False,
+                        "sync_interval_seconds": 60,
+                    }
+                ).encode("utf-8"),
+            )
+        if url.endswith("/v1/ingest/strikes"):
+            payload = json.loads(body.decode("utf-8"))
+            batches.append(payload)
+            return (
+                202,
+                {},
+                json.dumps({"accepted": len(payload["events"]), "deduplicated": 0, "quota_remaining": 100}).encode("utf-8"),
+            )
+        return 404, {}, b""
+
+    engine = PhinehasDefenseEngine(
+        action="terminate",
+        allow_list=[],
+        logging_enabled=False,
+        console=ConsoleConfig(
+            api_key="phn_live_py_rep",
+            endpoint="https://ingest.test.local",
+            transport=mock_transport,
+            sync_interval_ms=60_000,
+            flush_interval_ms=60_000,
+        ),
+    )
+
+    engine.evaluate_sync(ip="198.51.100.30", path="/.env")
+    engine.evaluate_sync(ip="198.51.100.30", path="/.env")
+    engine.evaluate_sync(ip="198.51.100.30", path="/%2eenv/")
+    engine.evaluate_sync(ip="198.51.100.30", path="/wp-login.php")
+    engine.flush()
+    engine.close()
+
+    assert len(batches) == 1
+    events = batches[0]["events"]
+    assert len(events) == 3
+    assert events[0]["event"] == "PHINEHAS_SPEAR_STRIKE"
+    repeats = {e["target"].get("normalized_path", e["target"]["path"]): e for e in events[1:]}
+    assert repeats["/.env"]["event"] == "PHINEHAS_REPEAT_BLOCK"
+    assert repeats["/.env"]["verdict"]["repeat_count"] == 2
+    assert repeats["/wp-login.php"]["verdict"]["repeat_count"] == 1

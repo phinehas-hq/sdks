@@ -38,13 +38,10 @@ return [
     | IP Allow List
     |--------------------------------------------------------------------------
     |
-    | IP addresses exempted from honeypots and threat bans (e.g. localhost).
+    | IP addresses explicitly exempted from honeypots and threat bans (empty by default).
     |
     */
-    'allow_list' => [
-        '127.0.0.1',
-        '::1',
-    ],
+    'allow_list' => [],
 
     /*
     |--------------------------------------------------------------------------

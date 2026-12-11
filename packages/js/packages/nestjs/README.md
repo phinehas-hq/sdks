@@ -87,7 +87,7 @@ import Redis from 'ioredis';
           header: 'cf-connecting-ip', // Cloudflare / AWS ALB client IP
         },
 
-        // [OPTIONAL - DEFAULT: ['127.0.0.1', '::1']]
+        // [OPTIONAL - DEFAULT: []]
         allowList: ['127.0.0.1', '::1'],
 
         // [OPTIONAL - DEFAULT: built-in traps + RFC 8615]

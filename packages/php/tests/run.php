@@ -44,6 +44,7 @@ $tests = [
     [new MemoryStoreTest(), 'testTTLExpiration', 'MemoryStore: TTL Expiration'],
     [new LaravelMiddlewareTest(), 'testCleanRoutePassThrough', 'Laravel Middleware: Clean Route Pass-Through'],
     [new LaravelMiddlewareTest(), 'testStrikeAndSubsequentBan', 'Laravel Middleware: Strike Interception & Subsequent Ban'],
+    [new LaravelMiddlewareTest(), 'testNoDefaultLocalhostWhitelist', 'Laravel Middleware: No Default Localhost Whitelisting'],
 ];
 
 $passed = 0;

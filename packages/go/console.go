@@ -47,6 +47,7 @@ type incomingStrikeVerdict struct {
 	BanStore      string        `json:"ban_store,omitempty"`
 	BanTTLSeconds int           `json:"ban_ttl_seconds,omitempty"`
 	Source        VerdictSource `json:"source"`
+	RepeatCount   int64         `json:"repeat_count,omitempty"`
 }
 
 type incomingStrikeEvent struct {
@@ -97,8 +98,10 @@ type ConsoleClient struct {
 	onSyncError    func(err error)
 	httpClient     *http.Client
 
-	queueMu sync.Mutex
-	queue   []incomingStrikeEvent
+	queueMu     sync.Mutex
+	queue       []incomingStrikeEvent
+	repeatBuf   map[string]*incomingStrikeEvent
+	repeatOrder []string
 
 	flushMu sync.Mutex
 	syncMu  sync.Mutex
@@ -191,7 +194,8 @@ func NewConsoleClient(cfg *ConsoleConfig, sdkIdentifier string) *ConsoleClient {
 			},
 			globalIPs: make(map[string]struct{}),
 		},
-		stopCh: make(chan struct{}),
+		repeatBuf: make(map[string]*incomingStrikeEvent),
+		stopCh:    make(chan struct{}),
 	}
 }
 
@@ -380,8 +384,14 @@ func (c *ConsoleClient) SyncOnce(ctx context.Context) (*SDKSyncResponse, error) 
 	return &parsed, nil
 }
 
-// EnqueueStrike pushes a strike onto the bounded ring buffer and triggers async flush at threshold.
-func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, banStoreName string, banTTLSeconds int) {
+func buildIncomingEvent(
+	strike StrikeEvent,
+	actionTaken Action,
+	banStoreName string,
+	banTTLSeconds int,
+	eventName string,
+	repeatCount int64,
+) incomingStrikeEvent {
 	source := strike.Source
 	if source == "" {
 		if strike.RuleMatched == RuleGlobalFeed {
@@ -391,10 +401,10 @@ func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, ba
 		}
 	}
 
-	ev := incomingStrikeEvent{
+	return incomingStrikeEvent{
 		EventID:   generateEventID(),
 		Timestamp: strike.Timestamp,
-		Event:     "PHINEHAS_SPEAR_STRIKE",
+		Event:     eventName,
 		Actor: incomingStrikeActor{
 			IP:        strike.IP,
 			UserAgent: strike.Headers["user-agent"],
@@ -411,8 +421,14 @@ func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, ba
 			BanStore:      banStoreName,
 			BanTTLSeconds: banTTLSeconds,
 			Source:        source,
+			RepeatCount:   repeatCount,
 		},
 	}
+}
+
+// EnqueueStrike pushes a strike onto the bounded ring buffer and triggers async flush at threshold.
+func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, banStoreName string, banTTLSeconds int) {
+	ev := buildIncomingEvent(strike, actionTaken, banStoreName, banTTLSeconds, "PHINEHAS_SPEAR_STRIKE", 0)
 
 	shouldFlush := false
 	c.queueMu.Lock()
@@ -420,7 +436,7 @@ func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, ba
 		c.queue = c.queue[1:]
 	}
 	c.queue = append(c.queue, ev)
-	if len(c.queue) >= c.batchSize {
+	if len(c.queue)+len(c.repeatBuf) >= c.batchSize {
 		shouldFlush = true
 	}
 	c.queueMu.Unlock()
@@ -434,23 +450,69 @@ func (c *ConsoleClient) EnqueueStrike(strike StrikeEvent, actionTaken Action, ba
 	}
 }
 
-// Flush drains up to batchSize events and transmits POST /v1/ingest/strikes.
+// EnqueueRepeatBlock aggregates repeat blocks from already-banned IPs keyed by (ip, normalizedPath, actionTaken).
+func (c *ConsoleClient) EnqueueRepeatBlock(strike StrikeEvent, actionTaken Action, banStoreName string, banTTLSeconds int) {
+	normPath := strike.NormalizedPath
+	if normPath == "" {
+		normPath = strike.Path
+	}
+	key := strike.IP + "|" + normPath + "|" + string(actionTaken)
+
+	c.queueMu.Lock()
+	if existing, ok := c.repeatBuf[key]; ok {
+		if existing.Verdict.RepeatCount <= 0 {
+			existing.Verdict.RepeatCount = 1
+		}
+		existing.Verdict.RepeatCount++
+		existing.Timestamp = strike.Timestamp
+		if existing.Actor.UserAgent == "" {
+			existing.Actor.UserAgent = strike.Headers["user-agent"]
+		}
+		if existing.Target.Host == "" {
+			existing.Target.Host = strike.Headers["host"]
+		}
+		c.queueMu.Unlock()
+		return
+	}
+
+	if len(c.repeatBuf) >= c.maxQueueSize && len(c.repeatOrder) > 0 {
+		oldest := c.repeatOrder[0]
+		c.repeatOrder = c.repeatOrder[1:]
+		delete(c.repeatBuf, oldest)
+	}
+	ev := buildIncomingEvent(strike, actionTaken, banStoreName, banTTLSeconds, "PHINEHAS_REPEAT_BLOCK", 1)
+	c.repeatBuf[key] = &ev
+	c.repeatOrder = append(c.repeatOrder, key)
+	c.queueMu.Unlock()
+}
+
+// Flush drains up to batchSize events (including repeat-block summaries) and transmits POST /v1/ingest/strikes.
 func (c *ConsoleClient) Flush(ctx context.Context) (*IngestBatchResponse, error) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
 
 	c.queueMu.Lock()
-	if len(c.queue) == 0 {
+	if len(c.queue) == 0 && len(c.repeatBuf) == 0 {
 		c.queueMu.Unlock()
 		return nil, nil
 	}
-	count := c.batchSize
-	if len(c.queue) < count {
-		count = len(c.queue)
+	batch := make([]incomingStrikeEvent, 0, c.batchSize)
+	if len(c.queue) > 0 {
+		take := c.batchSize
+		if len(c.queue) < take {
+			take = len(c.queue)
+		}
+		batch = append(batch, c.queue[:take]...)
+		c.queue = c.queue[take:]
 	}
-	batch := make([]incomingStrikeEvent, count)
-	copy(batch, c.queue[:count])
-	c.queue = c.queue[count:]
+	for len(batch) < c.batchSize && len(c.repeatOrder) > 0 {
+		key := c.repeatOrder[0]
+		c.repeatOrder = c.repeatOrder[1:]
+		if ev, ok := c.repeatBuf[key]; ok {
+			batch = append(batch, *ev)
+			delete(c.repeatBuf, key)
+		}
+	}
 	c.queueMu.Unlock()
 
 	reqBody, err := json.Marshal(ingestBatchRequest{
@@ -508,7 +570,7 @@ func (c *ConsoleClient) Close() error {
 
 	for {
 		c.queueMu.Lock()
-		remaining := len(c.queue)
+		remaining := len(c.queue) + len(c.repeatBuf)
 		c.queueMu.Unlock()
 		if remaining == 0 {
 			break

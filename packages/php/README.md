@@ -89,8 +89,8 @@ return [
         'depth' => (int) env('PHINEHAS_PROXY_DEPTH', 0),
     ],
 
-    // [OPTIONAL - DEFAULT: ['127.0.0.1', '::1']]
-    // Whitelisted IP addresses exempt from bans and threat evaluation
+    // [OPTIONAL - DEFAULT: []]
+    // Whitelisted IP addresses explicitly exempt from bans and threat evaluation
     'allow_list' => [
         '127.0.0.1',
         '::1',
@@ -138,7 +138,7 @@ services:
                     trust: true
                     header: 'CF-Connecting-IP'
 
-                # [OPTIONAL - DEFAULT: ['127.0.0.1', '::1']]
+                # [OPTIONAL - DEFAULT: []]
                 allow_list:
                     - '127.0.0.1'
                     - '::1'

@@ -13,6 +13,7 @@ from .console import ConsoleClient
 from .evaluator import ThreatEvaluator
 from .ip import is_ip_allowed, normalize_ip
 from .logger import PhinehasLogger
+from .normalizer import normalize_path
 from .store import BanStore, MemoryStore, RedisStore
 from .types import (
     BanAction,
@@ -59,7 +60,7 @@ class PhinehasDefenseEngine:
     ) -> None:
         self.ttl = ttl
         self.action: BanAction = action
-        self.allow_list = allow_list if allow_list is not None else ["127.0.0.1", "::1"]
+        self.allow_list = list(allow_list) if allow_list is not None else []
         self.explicit_action = explicit_action
         self.explicit_ttl = explicit_ttl
         self.explicit_exclude_defaults = explicit_exclude_defaults
@@ -139,6 +140,7 @@ class PhinehasDefenseEngine:
         action: BanAction,
         ttl: Optional[int],
         send_to_console: bool,
+        is_repeat_block: bool = False,
     ) -> None:
         strike: StrikeEvent = {
             "ip": ip,
@@ -157,7 +159,12 @@ class PhinehasDefenseEngine:
             host=headers.get("host") or headers.get("Host"),
         )
         if send_to_console and self.console_client is not None:
-            self.console_client.enqueue_strike(
+            enqueue_fn = (
+                self.console_client.enqueue_repeat_block
+                if is_repeat_block
+                else self.console_client.enqueue_strike
+            )
+            enqueue_fn(
                 strike=strike,
                 action_taken=action,
                 ban_store_name=self.store_name,
@@ -201,22 +208,24 @@ class PhinehasDefenseEngine:
             else False
         )
         if is_banned:
+            norm_path = normalize_path(path)
             self._emit_strike(
                 ip=norm_ip,
                 path=path,
-                normalized_path=path,
+                normalized_path=norm_path,
                 method=method,
                 headers=hdrs,
                 rule_matched="explicit_trap",
                 source="local_rule",
                 action=action,
                 ttl=ttl,
-                send_to_console=False,
+                send_to_console=True,
+                is_repeat_block=True,
             )
             return DefenseDecision(
                 is_blocked=True,
                 action=action,
-                normalized_path=path,
+                normalized_path=norm_path,
                 rule_matched="explicit_trap",
                 source="local_rule",
             )
@@ -291,22 +300,24 @@ class PhinehasDefenseEngine:
             return DefenseDecision(is_blocked=False, action=action, normalized_path=path)
 
         if await self.store.is_banned(norm_ip):
+            norm_path = normalize_path(path)
             self._emit_strike(
                 ip=norm_ip,
                 path=path,
-                normalized_path=path,
+                normalized_path=norm_path,
                 method=method,
                 headers=hdrs,
                 rule_matched="explicit_trap",
                 source="local_rule",
                 action=action,
                 ttl=ttl,
-                send_to_console=False,
+                send_to_console=True,
+                is_repeat_block=True,
             )
             return DefenseDecision(
                 is_blocked=True,
                 action=action,
-                normalized_path=path,
+                normalized_path=norm_path,
                 rule_matched="explicit_trap",
                 source="local_rule",
             )

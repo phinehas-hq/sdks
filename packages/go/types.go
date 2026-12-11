@@ -138,7 +138,7 @@ type Config struct {
 	Action          Action         // Action to take on strike (Default: ActionTerminate)
 	CustomTraps     []string       // Extra paths to trap
 	ExcludeDefaults bool           // Disable default non-dot traps
-	AllowList       []string       // Whitelisted IP addresses / CIDRs (Default: 127.0.0.1, ::1)
+	AllowList       []string       // Whitelisted IP addresses / CIDRs (Default: none)
 	Proxy           ProxyConfig    // Trusted reverse proxy settings
 	LoggingEnabled  bool           // Whether logging is active (Default: true)
 	LogFormat       LogFormat      // "structured" or "compact"

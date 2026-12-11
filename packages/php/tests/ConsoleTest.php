@@ -280,5 +280,65 @@ final class ConsoleTest
         );
         assert($symfony->verify()['valid'] === true);
         $symfony->close();
+
+        // Verify repeat-block aggregation by (ip, normalized_path, action)
+        $repBatches = [];
+        $repTransport = static function (string $method, string $url, array $headers, ?string $body) use (&$repBatches): array {
+            if (str_ends_with($url, '/v1/sdk/sync')) {
+                return [
+                    200,
+                    ['content-type' => 'application/json'],
+                    json_encode([
+                        'etag' => '"v1"',
+                        'config_version' => 1,
+                        'settings' => [
+                            'whitelist' => [],
+                            'custom_traps' => [],
+                            'exclude_default_traps' => false,
+                            'default_action' => 'reject',
+                            'ban_duration_seconds' => 3600,
+                            'global_feed_enabled' => false,
+                        ],
+                        'global_ips' => [],
+                        'global_feed_paused' => false,
+                        'sync_interval_seconds' => 60,
+                    ]),
+                ];
+            }
+            if (str_ends_with($url, '/v1/ingest/strikes')) {
+                $data = json_decode((string) $body, true);
+                $repBatches[] = $data['events'] ?? [];
+                return [202, ['content-type' => 'application/json'], json_encode(['accepted' => count($data['events']), 'deduplicated' => 0, 'quota_remaining' => 100])];
+            }
+            return [404, [], ''];
+        };
+
+        $repEngine = new DefenseEngine(
+            action: 'reject',
+            allowList: [],
+            loggingEnabled: false,
+            console: [
+                'api_key' => 'phn_live_php_rep',
+                'endpoint' => 'https://ingest.test.local',
+                'transport' => $repTransport,
+            ],
+        );
+        $repEngine->evaluateRequest('198.51.100.55', '/.env');
+        $repEngine->evaluateRequest('198.51.100.55', '/.env');
+        $repEngine->evaluateRequest('198.51.100.55', '/.env/');
+        $repEngine->evaluateRequest('198.51.100.55', '/wp-login.php');
+        $repEngine->flush();
+
+        assert(count($repBatches) === 1);
+        assert(count($repBatches[0]) === 3);
+        assert($repBatches[0][0]['event'] === 'PHINEHAS_SPEAR_STRIKE');
+        $repByPath = [];
+        foreach (array_slice($repBatches[0], 1) as $ev) {
+            $p = $ev['target']['normalized_path'] ?? $ev['target']['path'];
+            $repByPath[$p] = $ev;
+        }
+        assert($repByPath['/.env']['event'] === 'PHINEHAS_REPEAT_BLOCK');
+        assert($repByPath['/.env']['verdict']['repeat_count'] === 2);
+        assert($repByPath['/wp-login.php']['verdict']['repeat_count'] === 1);
     }
 }

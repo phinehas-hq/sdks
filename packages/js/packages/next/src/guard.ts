@@ -83,7 +83,6 @@ export function createPhinehasEdgeGuard(options?: PhinehasOptions): PhinehasEdge
   const engine = new PhinehasDefenseEngine({
     options,
     defaultAction: 'reject',
-    defaultAllowList: ['127.0.0.1', '::1'],
     sdkIdentifier: '@phinehas/next@1.0.0'
   });
 

@@ -269,3 +269,74 @@ test('PhinehasDefenseEngine: strict whitelist > global_feed > remote traps + aut
   await engine.close();
   assert.ok(networkCalls >= 2);
 });
+
+test('PhinehasDefenseEngine: aggregates repeat blocks by (ip, normalizedPath, action) and flushes to Console', async () => {
+  const batches: any[] = [];
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith('/v1/sdk/sync')) {
+      return jsonResponse({
+        etag: '"v1"',
+        config_version: 1,
+        settings: {
+          whitelist: [],
+          custom_traps: [],
+          exclude_default_traps: false,
+          default_action: 'terminate',
+          ban_duration_seconds: 3600,
+          global_feed_enabled: false
+        },
+        global_ips: [],
+        global_feed_paused: false,
+        sync_interval_seconds: 60
+      });
+    }
+    if (url.endsWith('/v1/ingest/strikes')) {
+      const payload = JSON.parse(String(init?.body));
+      batches.push(payload);
+      return jsonResponse({ accepted: payload.events.length, deduplicated: 0, quota_remaining: 19990 }, 202);
+    }
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+
+  const engine = new PhinehasDefenseEngine({
+    options: {
+      action: 'terminate',
+      allowList: [],
+      logging: { enabled: false },
+      console: {
+        apiKey: 'phn_live_rep',
+        endpoint: 'https://ingest.test.local',
+        fetchImpl: mockFetch,
+        syncIntervalMs: 60_000,
+        flushIntervalMs: 60_000
+      }
+    }
+  });
+
+  // Initial strike on /.env
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/.env' });
+  // 3 repeat blocks on /.env (including traversal/trailing slash normalization) + 2 on /wp-login.php
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/.env' });
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/%2eenv/' });
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/.env' });
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/wp-login.php' });
+  await engine.evaluateRequest({ ip: '198.51.100.20', path: '/wp-login.php' });
+
+  await engine.flush();
+  await engine.close();
+
+  assert.strictEqual(batches.length, 1);
+  const events = batches[0].events;
+  assert.strictEqual(events.length, 3);
+  assert.strictEqual(events[0].event, 'PHINEHAS_SPEAR_STRIKE');
+  assert.strictEqual(events[0].target.path, '/.env');
+
+  const repeats = events.slice(1);
+  const envRepeat = repeats.find((e: any) => (e.target.normalized_path || e.target.path) === '/.env');
+  const wpRepeat = repeats.find((e: any) => (e.target.normalized_path || e.target.path) === '/wp-login.php');
+  assert.strictEqual(envRepeat.event, 'PHINEHAS_REPEAT_BLOCK');
+  assert.strictEqual(envRepeat.verdict.repeat_count, 3);
+  assert.strictEqual(wpRepeat.event, 'PHINEHAS_REPEAT_BLOCK');
+  assert.strictEqual(wpRepeat.verdict.repeat_count, 2);
+});

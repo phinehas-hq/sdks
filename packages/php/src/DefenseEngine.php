@@ -40,7 +40,7 @@ final class DefenseEngine
         $this->action = $action ?? 'reject';
         $this->explicitTtl = $ttl !== null;
         $this->ttl = $ttl ?? 86400;
-        $this->allowList = $allowList ?? ['127.0.0.1', '::1'];
+        $this->allowList = $allowList ?? [];
         $this->explicitExcludeDefaults = $excludeDefaults !== null;
 
         $this->store = $store ?? new MemoryStore(defaultTtlSeconds: $this->ttl);
@@ -94,6 +94,7 @@ final class DefenseEngine
         string $action,
         ?int $ttl,
         bool $sendToConsole,
+        bool $isRepeatBlock = false,
     ): void {
         $strike = new StrikeEvent(
             ip: $ip,
@@ -107,7 +108,11 @@ final class DefenseEngine
         );
         $this->logger->logStrike($strike, $action, $this->storeName, $ttl);
         if ($sendToConsole && $this->consoleClient !== null) {
-            $this->consoleClient->enqueueStrike($strike, $action, $this->storeName, $ttl);
+            if ($isRepeatBlock) {
+                $this->consoleClient->enqueueRepeatBlock($strike, $action, $this->storeName, $ttl);
+            } else {
+                $this->consoleClient->enqueueStrike($strike, $action, $this->storeName, $ttl);
+            }
         }
     }
 
@@ -148,24 +153,26 @@ final class DefenseEngine
 
         // 2. Local BanStore
         if ($this->store->isBanned($normIp)) {
+            $normPath = Normalizer::normalize($rawPath);
             $this->emitStrike(
                 $normIp,
                 $rawPath,
-                $rawPath,
+                $normPath,
                 $method,
                 $headers,
                 'explicit_trap',
                 'local_rule',
                 $action,
                 $ttl,
-                false,
+                true,
+                true,
             );
             return [
                 'is_blocked' => true,
                 'action' => $action,
                 'rule_matched' => 'explicit_trap',
                 'source' => 'local_rule',
-                'normalized_path' => $rawPath,
+                'normalized_path' => $normPath,
             ];
         }
 

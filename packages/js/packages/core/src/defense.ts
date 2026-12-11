@@ -7,6 +7,7 @@ import { ConsoleClient } from './console.ts';
 import { ThreatEvaluator } from './evaluator.ts';
 import { isIpAllowed, normalizeIp } from './ip.ts';
 import { PhinehasLogger } from './logger.ts';
+import { normalizePath } from './normalizer.ts';
 import { MemoryStore, RedisStore } from './store/index.ts';
 import type {
   BanAction,
@@ -114,6 +115,7 @@ export class PhinehasDefenseEngine {
     action: BanAction;
     ttl: number | null;
     sendToConsole: boolean;
+    isRepeatBlock?: boolean;
   }): void {
     const strike: StrikeEvent = {
       ip: params.ip,
@@ -136,14 +138,19 @@ export class PhinehasDefenseEngine {
     });
 
     if (params.sendToConsole && this.consoleClient) {
-      this.consoleClient.enqueueStrike({
+      const payload = {
         strike,
         actionTaken: params.action,
         banStoreName: this.storeDriverName,
         banTtlSeconds: params.ttl,
         userAgent: params.headers['user-agent'],
         host: params.headers.host
-      });
+      };
+      if (params.isRepeatBlock) {
+        this.consoleClient.enqueueRepeatBlock(payload);
+      } else {
+        this.consoleClient.enqueueStrike(payload);
+      }
     }
   }
 
@@ -171,24 +178,26 @@ export class PhinehasDefenseEngine {
     // 2. Local BanStore check
     const isBanned = await this.store.isBanned(normalizedIp);
     if (isBanned) {
+      const normalizedPath = normalizePath(input.path);
       this.emitStrike({
         ip: normalizedIp,
         path: input.path,
-        normalizedPath: input.path,
+        normalizedPath,
         method,
         headers,
         ruleMatched: 'explicit_trap',
         source: 'local_rule',
         action,
         ttl,
-        sendToConsole: false
+        sendToConsole: true,
+        isRepeatBlock: true
       });
       return {
         isBlocked: true,
         action,
         ruleMatched: 'explicit_trap',
         source: 'local_rule',
-        normalizedPath: input.path
+        normalizedPath
       };
     }
 

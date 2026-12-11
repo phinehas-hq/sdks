@@ -259,3 +259,92 @@ func TestGuardConsolePrecedenceAndGlobalFeed(t *testing.T) {
 		t.Fatalf("expected 2 ingested strikes, got %d", ingested.Load())
 	}
 }
+
+func TestGuardRepeatBlockAggregationByIPAndPath(t *testing.T) {
+	type capturedEvent struct {
+		Event  string `json:"event"`
+		Target struct {
+			Path           string `json:"path"`
+			NormalizedPath string `json:"normalized_path"`
+		} `json:"target"`
+		Verdict struct {
+			RepeatCount int64 `json:"repeat_count"`
+		} `json:"verdict"`
+	}
+	var batches [][]capturedEvent
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/sdk/sync":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(phinehas.SDKSyncResponse{
+				ETag:          `"v1"`,
+				ConfigVersion: 1,
+				Settings: phinehas.SyncedProjectSettings{
+					DefaultAction: phinehas.ActionReject,
+				},
+			})
+		case "/v1/ingest/strikes":
+			var req struct {
+				Events []capturedEvent `json:"events"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			batches = append(batches, req.Events)
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(phinehas.IngestBatchResponse{Accepted: len(req.Events)})
+		}
+	})
+
+	guard := phinehas.New(phinehas.Config{
+		Action:    phinehas.ActionReject,
+		AllowList: []string{},
+		Console: &phinehas.ConsoleConfig{
+			APIKey:          "phn_live_go_rep",
+			Endpoint:        "https://ingest.test.local",
+			SyncIntervalMs:  60000,
+			FlushIntervalMs: 60000,
+			HTTPClient:      clientFromHandler(handler),
+		},
+	})
+
+	hit := func(path string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", path, nil)
+		req.RemoteAddr = "198.51.100.40:1234"
+		guard.Wrap(dummyHandler()).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d", path, rec.Code)
+		}
+	}
+
+	hit("/.env")
+	hit("/.env")
+	hit("/.env/")
+	hit("/wp-login.php")
+
+	if _, err := guard.Flush(context.Background()); err != nil {
+		t.Fatalf("flush failed: %v", err)
+	}
+	_ = guard.Close()
+
+	if len(batches) != 1 || len(batches[0]) != 3 {
+		t.Fatalf("expected 1 batch of 3 events, got %+v", batches)
+	}
+	if batches[0][0].Event != "PHINEHAS_SPEAR_STRIKE" {
+		t.Fatalf("expected initial PHINEHAS_SPEAR_STRIKE, got %+v", batches[0][0])
+	}
+	byPath := map[string]capturedEvent{}
+	for _, ev := range batches[0][1:] {
+		p := ev.Target.NormalizedPath
+		if p == "" {
+			p = ev.Target.Path
+		}
+		byPath[p] = ev
+	}
+	if byPath["/.env"].Event != "PHINEHAS_REPEAT_BLOCK" || byPath["/.env"].Verdict.RepeatCount != 2 {
+		t.Fatalf("expected /.env repeat_count=2, got %+v", byPath["/.env"])
+	}
+	if byPath["/wp-login.php"].Event != "PHINEHAS_REPEAT_BLOCK" || byPath["/wp-login.php"].Verdict.RepeatCount != 1 {
+		t.Fatalf("expected /wp-login.php repeat_count=1, got %+v", byPath["/wp-login.php"])
+	}
+}

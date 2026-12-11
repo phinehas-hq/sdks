@@ -144,9 +144,6 @@ func New(cfg Config) *Guard {
 	}
 
 	allows := cfg.AllowList
-	if allows == nil {
-		allows = []string{"127.0.0.1", "::1"}
-	}
 
 	eval := NewThreatEvaluator(cfg.CustomTraps, cfg.ExcludeDefaults)
 	log := NewLogger(cfg.LoggingEnabled, cfg.LogFormat, cfg.OnStrike)
@@ -233,6 +230,7 @@ func (g *Guard) recordStrike(
 	userAgent string,
 	host string,
 	sendToConsole bool,
+	isRepeatBlock bool,
 ) {
 	strike := StrikeEvent{
 		IP:             ip,
@@ -247,7 +245,11 @@ func (g *Guard) recordStrike(
 	ttlSec := int(ttl.Seconds())
 	g.logger.LogStrike(strike, action, g.storeName, ttlSec, userAgent, host)
 	if sendToConsole && g.console != nil {
-		g.console.EnqueueStrike(strike, action, g.storeName, ttlSec)
+		if isRepeatBlock {
+			g.console.EnqueueRepeatBlock(strike, action, g.storeName, ttlSec)
+		} else {
+			g.console.EnqueueStrike(strike, action, g.storeName, ttlSec)
+		}
 	}
 }
 
@@ -281,9 +283,10 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 		// 2. Check existing ban
 		isBanned, err := g.store.IsBanned(clientIP)
 		if err == nil && isBanned {
+			normPath := NormalizePath(r.URL.Path)
 			g.recordStrike(
-				clientIP, r.URL.Path, r.URL.Path, r.Method, headers,
-				RuleExplicitTrap, SourceLocalRule, action, ttl, r.UserAgent(), r.Host, false,
+				clientIP, r.URL.Path, normPath, r.Method, headers,
+				RuleExplicitTrap, SourceLocalRule, action, ttl, r.UserAgent(), r.Host, true, true,
 			)
 			ExecuteAction(action, w)
 			return
@@ -295,7 +298,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 				_ = g.store.Ban(clientIP, ttl)
 				g.recordStrike(
 					clientIP, r.URL.Path, r.URL.Path, r.Method, headers,
-					RuleGlobalFeed, SourceGlobalFeed, action, ttl, r.UserAgent(), r.Host, true,
+					RuleGlobalFeed, SourceGlobalFeed, action, ttl, r.UserAgent(), r.Host, true, false,
 				)
 				ExecuteAction(action, w)
 				return
@@ -308,7 +311,7 @@ func (g *Guard) Wrap(next http.Handler) http.Handler {
 			_ = g.store.Ban(clientIP, ttl)
 			g.recordStrike(
 				clientIP, r.URL.Path, res.NormalizedPath, r.Method, headers,
-				res.RuleMatched, SourceLocalRule, action, ttl, r.UserAgent(), r.Host, true,
+				res.RuleMatched, SourceLocalRule, action, ttl, r.UserAgent(), r.Host, true, false,
 			)
 			ExecuteAction(action, w)
 			return

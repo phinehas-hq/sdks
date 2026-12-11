@@ -71,6 +71,7 @@ export class ConsoleClient {
   private readonly fetchImpl: typeof fetch;
 
   private readonly queue: IncomingStrikeEvent[] = [];
+  private readonly repeatBuffer = new Map<string, IncomingStrikeEvent>();
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private syncTimer: ReturnType<typeof setTimeout> | null = null;
   private inFlightFlush: Promise<IngestBatchResponse | null> | null = null;
@@ -311,20 +312,94 @@ export class ConsoleClient {
     }
   }
 
+  /**
+   * Aggregates repeat blocks from already-banned IPs keyed by (ip, normalizedPath, actionTaken)
+   * over the current flush window so live streams and quotas reflect every blocked request cleanly.
+   */
+  public enqueueRepeatBlock(params: {
+    strike: StrikeEvent;
+    actionTaken: BanAction;
+    banStoreName: string;
+    banTtlSeconds: number | null;
+    userAgent?: string;
+    host?: string;
+  }): void {
+    if (this.closed) return;
+
+    const { strike, actionTaken, banStoreName, banTtlSeconds, userAgent, host } = params;
+    const normPath = strike.normalizedPath || strike.path;
+    const key = `${strike.ip}|${normPath}|${actionTaken}`;
+    const existing = this.repeatBuffer.get(key);
+
+    if (existing) {
+      existing.verdict.repeat_count = (existing.verdict.repeat_count ?? 1) + 1;
+      existing.timestamp = strike.timestamp;
+      if (!existing.actor.user_agent && (userAgent || strike.headers['user-agent'])) {
+        existing.actor.user_agent = userAgent || strike.headers['user-agent'];
+      }
+      if (!existing.target.host && (host || strike.headers.host)) {
+        existing.target.host = host || strike.headers.host;
+      }
+      return;
+    }
+
+    if (this.repeatBuffer.size >= this.maxQueueSize) {
+      const oldestKey = this.repeatBuffer.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.repeatBuffer.delete(oldestKey);
+      }
+    }
+
+    const ua = userAgent || strike.headers['user-agent'];
+    const targetHost = host || strike.headers.host;
+    this.repeatBuffer.set(key, {
+      event_id: generateEventId(),
+      timestamp: strike.timestamp,
+      event: 'PHINEHAS_REPEAT_BLOCK',
+      actor: {
+        ip: strike.ip,
+        ...(ua ? { user_agent: ua } : {})
+      },
+      target: {
+        path: strike.path,
+        ...(strike.normalizedPath ? { normalized_path: strike.normalizedPath } : {}),
+        method: strike.method,
+        ...(targetHost ? { host: targetHost } : {})
+      },
+      verdict: {
+        rule_matched: strike.ruleMatched,
+        action_taken: actionTaken,
+        ban_store: banStoreName,
+        ...(banTtlSeconds && banTtlSeconds > 0 ? { ban_ttl_seconds: banTtlSeconds } : {}),
+        source: strike.source ?? 'local_rule',
+        repeat_count: 1
+      }
+    });
+  }
+
   public get queuedCount(): number {
-    return this.queue.length;
+    return this.queue.length + this.repeatBuffer.size;
   }
 
   /**
-   * Drains up to batchSize queued events and posts to POST /v1/ingest/strikes.
+   * Drains up to batchSize queued events (including aggregated repeat blocks) and posts to POST /v1/ingest/strikes.
    */
   public flush(): Promise<IngestBatchResponse | null> {
     if (this.inFlightFlush !== null) {
       return this.inFlightFlush;
     }
-    if (this.queue.length === 0) return Promise.resolve(null);
+    if (this.queue.length === 0 && this.repeatBuffer.size === 0) return Promise.resolve(null);
 
     const batch = this.queue.splice(0, this.batchSize);
+    if (batch.length < this.batchSize && this.repeatBuffer.size > 0) {
+      for (const [key, item] of this.repeatBuffer.entries()) {
+        batch.push(item);
+        this.repeatBuffer.delete(key);
+        if (batch.length >= this.batchSize) {
+          break;
+        }
+      }
+    }
     this.inFlightFlush = (async () => {
       try {
         const response = await this.fetchImpl(`${this.endpoint}/v1/ingest/strikes`, {
@@ -376,7 +451,7 @@ export class ConsoleClient {
     if (this.inFlightFlush !== null) {
       await this.inFlightFlush;
     }
-    while (this.queue.length > 0) {
+    while (this.queue.length > 0 || this.repeatBuffer.size > 0) {
       await this.flush();
     }
   }

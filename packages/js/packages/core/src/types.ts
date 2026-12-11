@@ -19,6 +19,7 @@ export interface StrikeEvent {
   headers: Record<string, string>;
   ruleMatched: RuleMatched;
   source?: VerdictSource;
+  repeatCount?: number;
   timestamp: string; // ISO 8601
 }
 
@@ -164,5 +165,6 @@ export interface IncomingStrikeEvent {
     ban_store?: string;
     ban_ttl_seconds?: number;
     source: VerdictSource;
+    repeat_count?: number;
   };
 }

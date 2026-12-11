@@ -82,8 +82,8 @@ app.use(
       depth: 1,
     },
 
-    // [OPTIONAL - DEFAULT: ['127.0.0.1', '::1']]
-    // Trusted IP addresses or loopbacks exempt from all threat evaluation
+    // [OPTIONAL - DEFAULT: []]
+    // Trusted IP addresses explicitly exempt from all threat evaluation
     allowList: ['127.0.0.1', '::1', '10.0.0.1'],
 
     // [OPTIONAL - DEFAULT: built-in signatures + RFC 8615]

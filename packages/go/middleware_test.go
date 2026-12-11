@@ -176,3 +176,30 @@ func TestMiddlewareAllowListAndWellKnown(t *testing.T) {
 		t.Errorf("Expected allowlisted IP to return 200, got %d", rec2.Code)
 	}
 }
+
+func TestMiddlewareNoDefaultLocalhostWhitelist(t *testing.T) {
+	guard := phinehas.New(phinehas.Config{
+		Action:         phinehas.ActionReject,
+		LoggingEnabled: false,
+	})
+	defer guard.Close()
+
+	for _, addr := range []string{"127.0.0.1:12345", "[::1]:12345"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("GET", "/.env", nil)
+		req.RemoteAddr = addr
+		guard.Wrap(dummyHandler()).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("Expected %s without explicit AllowList to be blocked (403), got %d", addr, rec.Code)
+		}
+
+		// Subsequent clean route from now-banned localhost IP must also be blocked
+		recFollowUp := httptest.NewRecorder()
+		reqFollowUp := httptest.NewRequest("GET", "/api/v1/health", nil)
+		reqFollowUp.RemoteAddr = addr
+		guard.Wrap(dummyHandler()).ServeHTTP(recFollowUp, reqFollowUp)
+		if recFollowUp.Code != http.StatusForbidden {
+			t.Errorf("Expected banned %s to remain blocked on clean route (403), got %d", addr, recFollowUp.Code)
+		}
+	}
+}

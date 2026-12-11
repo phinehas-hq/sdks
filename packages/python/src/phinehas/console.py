@@ -87,6 +87,7 @@ class ConsoleClient:
         self._transport: HttpTransport = config.transport or _default_transport
 
         self._queue: Deque[Dict[str, Any]] = deque(maxlen=self.max_queue_size)
+        self._repeat_buffer: Dict[str, Dict[str, Any]] = {}
         self._queue_lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._sync_lock = threading.Lock()
@@ -235,21 +236,20 @@ class ConsoleClient:
                 self._report_error(exc)
                 return None
 
-    def enqueue_strike(
+    def _build_event(
         self,
         *,
         strike: StrikeEvent,
         action_taken: BanAction,
         ban_store_name: str,
         ban_ttl_seconds: Optional[int],
-        normalized_path: Optional[str] = None,
-        source: Optional[VerdictSource] = None,
-        user_agent: Optional[str] = None,
-        host: Optional[str] = None,
-    ) -> None:
-        if self._closed:
-            return
-
+        normalized_path: Optional[str],
+        source: Optional[VerdictSource],
+        user_agent: Optional[str],
+        host: Optional[str],
+        event_name: str,
+        repeat_count: Optional[int] = None,
+    ) -> Dict[str, Any]:
         ua = user_agent or strike["headers"].get("user-agent")
         target_host = host or strike["headers"].get("host")
         resolved_source: VerdictSource = (
@@ -276,39 +276,120 @@ class ConsoleClient:
         }
         if ban_ttl_seconds and ban_ttl_seconds > 0:
             verdict["ban_ttl_seconds"] = ban_ttl_seconds
+        if repeat_count is not None:
+            verdict["repeat_count"] = repeat_count
 
-        event: Dict[str, Any] = {
+        return {
             "event_id": str(uuid.uuid4()),
             "timestamp": strike["timestamp"],
-            "event": "PHINEHAS_SPEAR_STRIKE",
+            "event": event_name,
             "actor": actor,
             "target": target,
             "verdict": verdict,
         }
 
+    def enqueue_strike(
+        self,
+        *,
+        strike: StrikeEvent,
+        action_taken: BanAction,
+        ban_store_name: str,
+        ban_ttl_seconds: Optional[int],
+        normalized_path: Optional[str] = None,
+        source: Optional[VerdictSource] = None,
+        user_agent: Optional[str] = None,
+        host: Optional[str] = None,
+    ) -> None:
+        if self._closed:
+            return
+
+        event = self._build_event(
+            strike=strike,
+            action_taken=action_taken,
+            ban_store_name=ban_store_name,
+            ban_ttl_seconds=ban_ttl_seconds,
+            normalized_path=normalized_path,
+            source=source,
+            user_agent=user_agent,
+            host=host,
+            event_name="PHINEHAS_SPEAR_STRIKE",
+        )
+
         trigger_flush = False
         with self._queue_lock:
             self._queue.append(event)
-            if len(self._queue) >= self.batch_size:
+            if len(self._queue) + len(self._repeat_buffer) >= self.batch_size:
                 trigger_flush = True
 
         if trigger_flush:
             threading.Thread(target=self.flush, daemon=True).start()
 
+    def enqueue_repeat_block(
+        self,
+        *,
+        strike: StrikeEvent,
+        action_taken: BanAction,
+        ban_store_name: str,
+        ban_ttl_seconds: Optional[int],
+        normalized_path: Optional[str] = None,
+        source: Optional[VerdictSource] = None,
+        user_agent: Optional[str] = None,
+        host: Optional[str] = None,
+    ) -> None:
+        if self._closed:
+            return
+
+        norm_path = normalized_path or strike["path"]
+        key = f"{strike['ip']}|{norm_path}|{action_taken}"
+        ua = user_agent or strike["headers"].get("user-agent")
+        target_host = host or strike["headers"].get("host")
+
+        with self._queue_lock:
+            existing = self._repeat_buffer.get(key)
+            if existing is not None:
+                verdict = existing["verdict"]
+                verdict["repeat_count"] = int(verdict.get("repeat_count", 1)) + 1
+                existing["timestamp"] = strike["timestamp"]
+                if ua and "user_agent" not in existing["actor"]:
+                    existing["actor"]["user_agent"] = ua
+                if target_host and "host" not in existing["target"]:
+                    existing["target"]["host"] = target_host
+                return
+
+            if len(self._repeat_buffer) >= self.max_queue_size:
+                oldest_key = next(iter(self._repeat_buffer))
+                del self._repeat_buffer[oldest_key]
+
+            self._repeat_buffer[key] = self._build_event(
+                strike=strike,
+                action_taken=action_taken,
+                ban_store_name=ban_store_name,
+                ban_ttl_seconds=ban_ttl_seconds,
+                normalized_path=norm_path,
+                source=source,
+                user_agent=user_agent,
+                host=host,
+                event_name="PHINEHAS_REPEAT_BLOCK",
+                repeat_count=1,
+            )
+
     @property
     def queued_count(self) -> int:
         with self._queue_lock:
-            return len(self._queue)
+            return len(self._queue) + len(self._repeat_buffer)
 
     def flush(self) -> Optional[Dict[str, Any]]:
-        """Drain up to batch_size queued strikes and send POST /v1/ingest/strikes."""
+        """Drain up to batch_size queued strikes and repeat-block summaries and send POST /v1/ingest/strikes."""
         with self._flush_lock:
             with self._queue_lock:
-                if not self._queue:
+                if not self._queue and not self._repeat_buffer:
                     return None
                 batch: List[Dict[str, Any]] = []
                 while self._queue and len(batch) < self.batch_size:
                     batch.append(self._queue.popleft())
+                while self._repeat_buffer and len(batch) < self.batch_size:
+                    _, rep_event = self._repeat_buffer.popitem()
+                    batch.append(rep_event)
 
             try:
                 body_bytes = json.dumps(
